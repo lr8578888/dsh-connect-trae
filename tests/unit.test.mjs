@@ -14,12 +14,17 @@ import { cnChatDevice, sha256Hex } from '../src/crypto.js'
 import {
   buildMcpCapabilities,
   buildV5Body,
+  buildV5ContinueBody,
   iterV5Sse,
   mapUsage,
+  mergeArgumentFragments,
   normalizeEffort,
   restoreToolName,
   ToolCallAccum,
+  toolSearchNamesFromCall,
+  toolSearchResultText,
   translateV5Event,
+  unwrapDeferCall,
   userTextForTurns,
   V5StreamState,
   v5Headers,
@@ -61,17 +66,50 @@ test('v5Headers 带齐官方客户端标识与派生的设备号', () => {
   assert.equal(headers['X-Machine-Id'], mid)
 })
 
-test('buildMcpCapabilities 清洗工具名并还原', () => {
+test('buildMcpCapabilities 清洗工具名并还原（ToolSearch 发现形态）', () => {
   const tools = [
     { type: 'function', function: { name: 'get_weather', description: 'weather', parameters: { type: 'object' } } },
     { type: 'function', function: { name: 'fs.read-file', description: 'fs', parameters: { type: 'object' } } },
   ]
-  const { capabilities, fullToOrig } = buildMcpCapabilities(tools)
-  assert.deepEqual(capabilities.available_tool_list, ['mcp_codex_get_weather', 'mcp_codex_fs_read_file'])
-  assert.deepEqual(capabilities.mcp_tool_names.codex, ['get_weather', 'fs_read_file'])
-  assert.equal(restoreToolName('mcp_codex_get_weather', fullToOrig), 'get_weather')
-  assert.equal(restoreToolName('mcp_codex_fs_read_file', fullToOrig), 'fs.read-file')
-  assert.equal(capabilities.mcp_tools[0].tools[0].input_schema, '{"type":"object"}')
+  const { capabilities, fullToOrig, toolInfo } = buildMcpCapabilities(tools)
+  assert.deepEqual(capabilities.available_tool_list, ['ToolSearch', 'DeferExecuteTool'])
+  assert.deepEqual(capabilities.mcp_tool_names, { client: ['get_weather', 'fs_read_file'] })
+  const server = capabilities.mcp_tools[0]
+  assert.equal(server.server_name, 'client')
+  assert.equal(server.defer_loading_server_name, 'client')
+  assert.equal(server.tools[0].full_label, 'get_weather')
+  assert.equal(server.tools[0].input_schema, '{"type":"object"}')
+  assert.equal(restoreToolName('get_weather', fullToOrig), 'get_weather')
+  assert.equal(restoreToolName('fs_read_file', fullToOrig), 'fs.read-file')
+  assert.equal(toolInfo.get('get_weather').description, 'weather')
+})
+
+test('ToolSearch / DeferExecuteTool 往返：发现文本、解包参数、续轮体', () => {
+  const tools = [
+    { type: 'function', function: { name: 'get_weather', description: 'weather of a city', parameters: { type: 'object', properties: { city: { type: 'string' } } } } },
+  ]
+  const { fullToOrig, toolInfo } = buildMcpCapabilities(tools)
+  const searchCall = { id: 'c1', name: 'ToolSearch', arguments: '{"tool_names":["get_weather"]}' }
+  assert.deepEqual(toolSearchNamesFromCall(searchCall), ['get_weather'])
+  const text = toolSearchResultText(toolSearchNamesFromCall(searchCall), toolInfo)
+  assert.match(text, /Found 1 tool\(s\)\. Use DeferExecuteTool to invoke them\./)
+  assert.match(text, /## get_weather/)
+  const deferCall = { id: 'c2', name: 'DeferExecuteTool', arguments: '{"toolName":"get_weather","params":{"city":"Beijing"}}' }
+  assert.deepEqual(unwrapDeferCall(deferCall, fullToOrig), { id: 'c2', name: 'get_weather', arguments: '{"city":"Beijing"}' })
+  const cont = buildV5ContinueBody({ contextId: 'ctx-1', historyIds: ['h1', 'h1'], conversationId: 'conv-1', agentRunId: 'run-1', turn: { session_id: 's1', conversation_id: 'old', user_message_id: 'u1', agent_run_id: 'old-run' }, toolResults: [{ tool_call_id: 'c1', tool_name: 'ToolSearch', status: 'success', content: text, is_truncated: false }] })
+  assert.equal(cont.context_id, 'ctx-1')
+  assert.deepEqual(cont.history_id_list, ['h1'])
+  assert.equal(cont.turn.conversation_id, 'conv-1')
+  assert.equal(cont.turn.agent_run_id, 'run-1')
+  assert.equal(cont.turn.user_message_id, 'u1')
+  assert.equal(cont.input.tool_results.results[0].tool_name, 'ToolSearch')
+})
+
+test('分片参数合并：整体 JSON、分段对象、非法回退', () => {
+  assert.equal(mergeArgumentFragments(['{"city":', '"Beijing"}']), '{"city":"Beijing"}')
+  assert.deepEqual(JSON.parse(mergeArgumentFragments(['{"toolName":"get_weather"}', '{"params":{"city":"Beijing"}}'])), { toolName: 'get_weather', params: { city: 'Beijing' } })
+  assert.equal(mergeArgumentFragments(['not json', '{bad']), 'not json{bad')
+  assert.equal(mergeArgumentFragments([]), '')
 })
 
 test('buildV5Body: system → raw_rules，多轮历史 → transcript，Max → mode_type', () => {
@@ -158,7 +196,7 @@ test('iterV5Sse + translateV5Event + V5StreamState 生成 DSH chunks', async () 
 test('tool_call_delta → tool-call 块与 finish tool-calls', async () => {
   const sse = [
     'event: tool_call_delta',
-    'data: {"index":0,"tool_call_id":"call_1","tool_name":"mcp_codex_get_weather","arguments_delta":"{\\"city\\":\\"Beijing\\"}"}',
+    'data: {"index":0,"tool_call_id":"call_1","tool_name":"get_weather","arguments_delta":"{\\"city\\":\\"Beijing\\"}"}',
     '',
     'event: request_completion',
     'data: {"status":"completed","finish_reason":"tool_calls"}',
@@ -170,12 +208,13 @@ test('tool_call_delta → tool-call 块与 finish tool-calls', async () => {
   const { fullToOrig } = buildMcpCapabilities([{ name: 'get_weather', description: '', parameters: {} }])
   const accum = new ToolCallAccum(fullToOrig)
   const state = new V5StreamState()
-  const chunks = []
   for await (const frame of iterV5Sse(source())) {
     const t = translateV5Event(frame, accum)
     if (!t) continue
-    chunks.push(...state.feed(t.event, t.data))
+    state.feed(t.event, t.data)
   }
+  // 真实工具调用在 adapter 里解包后统一写入
+  const chunks = state.setToolCalls(accum.calls())
   chunks.push(...state.finish())
 
   const delta = chunks.find(chunk => chunk.type === 'tool-call-delta')

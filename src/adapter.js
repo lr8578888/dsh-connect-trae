@@ -9,14 +9,18 @@ import { toOpenAiMessages, repairToolPairing } from './messages.js'
 import {
   agentTypeFor,
   buildV5Body,
+  buildV5ContinueBody,
   iterV5Sse,
   MODE_TYPE_MAX,
   normalizeEffort,
   rememberAgentType,
   ToolCallAccum,
+  toolSearchNamesFromCall,
+  toolSearchResultText,
   translateV5Event,
   TRAE_HOST,
   TRAE_V5_PATH,
+  unwrapDeferCall,
   v5Headers,
   V5StreamState,
 } from './v5.js'
@@ -28,6 +32,7 @@ export const ROUTE_LABEL = 'Tree反代'
 const CATALOG_TTL_MS = 60 * 60 * 1000
 const RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000
 const AUTH_COOLDOWN_MS = 60 * 60 * 1000
+const MAX_DISCOVERY_ROUNDS = 10
 
 export const FALLBACK_MODELS = {
   'deepseek-v4.1-flash': { id: 'deepseek-v4.1-flash', configName: 'deepseek-v4.1-flash', displayName: 'DeepSeek-V4.1-Flash', contextWindow: 350000, maxWindow: 1000000, maxMode: true, multimodal: true, rate: 0.06 },
@@ -171,7 +176,7 @@ export class TraeAdapter {
 
       // 参数自愈: 400 去 mode_type → 再 lite→remote；500 也尝试 lite→remote。
       for (let heal = 0; heal < 3; heal += 1) {
-        const { body, fullToOrig } = buildV5Body({ messages: openAiMessages, modelKey, displayName, tools, agentType, modeType, effort })
+        const { body, fullToOrig, toolInfo } = buildV5Body({ messages: openAiMessages, modelKey, displayName, tools, agentType, modeType, effort })
 
         let response
         try {
@@ -194,7 +199,19 @@ export class TraeAdapter {
           const code = Number(parsed?.code ?? parsed?.Code ?? 0)
           const message = String(parsed?.message ?? parsed?.Message ?? text ?? '').slice(0, 300)
 
+          if (code === 4011 && agentType === 'solo_agent_lite' && heal < 2) {
+            agentType = 'solo_agent_remote'
+            rememberAgentType(modelKey, agentType)
+            account.agentType = agentType
+            this.store.save()
+            continue
+          }
           if (status === 401 || status === 403) {
+            if (code === 4011) {
+              this.accounts.markFailure(account, { cooldownMs: RATE_LIMIT_COOLDOWN_MS, error: `HTTP ${status}/${code} ${message}` })
+              lastError = new Error(`dsh-trae: 账号被限流 (${status}/${code}) ${message}`)
+              break
+            }
             this.accounts.markFailure(account, { cooldownMs: AUTH_COOLDOWN_MS, error: `HTTP ${status} ${message}` })
             lastError = new Error(`dsh-trae: 账号鉴权失败 (${status}) ${message}`)
             break
@@ -217,43 +234,124 @@ export class TraeAdapter {
           throw new Error(`dsh-trae: 上游 HTTP ${status} ${message}`)
         }
 
-        // SSE 处理
-        const stream = response.body
-        if (!stream) throw new Error('dsh-trae: 上游未返回流')
+        // SSE 处理（含 ToolSearch 发现轮续轮）
+        if (!response.body) throw new Error('dsh-trae: 上游未返回流')
 
-        const accum = new ToolCallAccum(fullToOrig)
         const state = new V5StreamState()
         let sawOutput = false
         let rotated = false
         let broken = false
+        let contextId = ''
+        let historyIds = []
+        let conversationId = ''
+        let agentRunId = ''
+        let sessionId = ''
+        let round = 0
 
         try {
-          for await (const frame of iterV5Sse(stream)) {
-            const translated = translateV5Event(frame, accum)
-            if (!translated) continue
-            if (translated.event === 'error') {
-              const code = Number(translated.data?.code ?? 0)
-              const message = String(translated.data?.message ?? '')
-              if (code === 4011 && !/u002/i.test(message)) {
-                this.accounts.markFailure(account, { cooldownMs: RATE_LIMIT_COOLDOWN_MS, error: `4011 ${message}` })
-                lastError = new Error(`dsh-trae: 账号被限流 4011 ${message}`)
-                if (sawOutput) throw lastError
-                rotated = true
-                break
+          while (true) {
+            const accum = new ToolCallAccum(fullToOrig)
+            state.beginRound()
+            let roundError = null
+
+            for await (const frame of iterV5Sse(response.body)) {
+              const translated = translateV5Event(frame, accum)
+              if (!translated) continue
+              if (translated.event === 'meta') {
+                const meta = translated.data ?? {}
+                if (meta.contextId) contextId = meta.contextId
+                if (meta.historyId) historyIds.push(String(meta.historyId))
+                if (meta.conversationId) conversationId = String(meta.conversationId)
+                if (meta.agentRunId) agentRunId = String(meta.agentRunId)
+                if (meta.sessionId) sessionId = String(meta.sessionId)
+                continue
               }
-              if (code === 401 || code === 403) {
-                this.accounts.markFailure(account, { cooldownMs: AUTH_COOLDOWN_MS, error: `${code} ${message}` })
-                lastError = new Error(`dsh-trae: 账号鉴权失败 ${code} ${message}`)
-                if (sawOutput) throw lastError
-                rotated = true
-                break
+              if (translated.event === 'error') {
+                const code = Number(translated.data?.code ?? 0)
+                const message = String(translated.data?.message ?? '')
+                if (code === 4011 && !/u002/i.test(message)) {
+                  this.accounts.markFailure(account, { cooldownMs: RATE_LIMIT_COOLDOWN_MS, error: `4011 ${message}` })
+                  lastError = new Error(`dsh-trae: 账号被限流 4011 ${message}`)
+                  if (sawOutput) throw lastError
+                  rotated = true
+                  break
+                }
+                if (code === 401 || code === 403) {
+                  this.accounts.markFailure(account, { cooldownMs: AUTH_COOLDOWN_MS, error: `${code} ${message}` })
+                  lastError = new Error(`dsh-trae: 账号鉴权失败 ${code} ${message}`)
+                  if (sawOutput) throw lastError
+                  rotated = true
+                  break
+                }
+                throw new Error(`dsh-trae: 上游错误 ${code} ${message.slice(0, 300)}`)
               }
-              throw new Error(`dsh-trae: 上游错误 ${code} ${message.slice(0, 300)}`)
+              for (const chunk of state.feed(translated.event, translated.data)) {
+                if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') sawOutput = true
+                yield chunk
+              }
             }
-            for (const chunk of state.feed(translated.event, translated.data)) {
-              if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') sawOutput = true
-              yield chunk
+
+            if (rotated) break
+
+            const calls = accum.calls()
+            const searches = calls.filter(call => call.name === 'ToolSearch')
+            const defers = calls.filter(call => call.name === 'DeferExecuteTool')
+            const direct = calls.filter(call => call.name !== 'ToolSearch' && call.name !== 'DeferExecuteTool')
+
+            // 只调了 ToolSearch：把发现的工具说明回给上游，续轮让它改调真实工具。
+            if (searches.length > 0 && defers.length === 0 && direct.length === 0) {
+              round += 1
+              if (round >= MAX_DISCOVERY_ROUNDS) {
+                throw new Error('dsh-trae: 模型反复调用 ToolSearch 却未调用真实工具（已达续轮上限）')
+              }
+              const results = searches.map(call => ({
+                tool_call_id: call.id,
+                tool_name: 'ToolSearch',
+                status: 'success',
+                content: toolSearchResultText(toolSearchNamesFromCall(call), toolInfo),
+                is_truncated: false,
+              }))
+              const contBody = buildV5ContinueBody({ contextId, historyIds, conversationId, agentRunId, turn: body.turn, toolResults: results })
+              let contResponse
+              try {
+                contResponse = await this.fetcher(`${TRAE_HOST}${TRAE_V5_PATH}`, {
+                  method: 'POST',
+                  headers: v5Headers(credential, { stream: true, requestId: uuid4() }),
+                  body: JSON.stringify(contBody),
+                  signal,
+                })
+              } catch (error) {
+                if (signal?.aborted) throw error
+                throw new Error(`dsh-trae: 续轮网络错误 ${error?.message ?? error}`)
+              }
+              if (!contResponse.ok) {
+                const text = await contResponse.text().catch(() => '')
+                throw new Error(`dsh-trae: 续轮 HTTP ${contResponse.status} ${text.slice(0, 300)}`)
+              }
+              if (!contResponse.body) throw new Error('dsh-trae: 续轮未返回流')
+              response = contResponse
+              continue
             }
+
+            // 最终工具调用：DeferExecuteTool 解包成真实工具调用，ToolSearch 丢弃。
+            const finalCalls = []
+            for (const call of calls) {
+              if (call.name === 'DeferExecuteTool') {
+                const unwrapped = unwrapDeferCall(call, fullToOrig)
+                if (unwrapped) finalCalls.push({ id: call.id || unwrapped.id, name: unwrapped.name, arguments: unwrapped.arguments })
+              } else if (call.name === 'ToolSearch') {
+                continue
+              } else {
+                finalCalls.push({ id: call.id, name: call.name, arguments: call.arguments })
+              }
+            }
+            if (finalCalls.length > 0) {
+              for (const chunk of state.setToolCalls(finalCalls)) {
+                sawOutput = true
+                yield chunk
+              }
+            }
+            break
           }
         } catch (error) {
           if (signal?.aborted) throw error

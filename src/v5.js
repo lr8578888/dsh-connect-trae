@@ -149,14 +149,21 @@ function sanitizeToolName(name) {
   return safe.slice(0, 60)
 }
 
-/** OpenAI tools → v5 capabilities。返回 { capabilities, fullToOrig }。 */
+/**
+ * OpenAI tools → v5 capabilities（与 dsh-connect-trae 的 v5 桥一致）。
+ *
+ * 云端对 deepseek 等模型默认只暴露 ToolSearch / DeferExecuteTool 两个延迟加载入口，
+ * 工具本体挂在 mcp_tools 的 client server 下、由云端按需发现；模型调 DeferExecuteTool
+ * 时才把真实工具名与参数交回给客户端执行。
+ * 返回 { capabilities, fullToOrig, toolInfo }。
+ */
 export function buildMcpCapabilities(tools) {
   const list = Array.isArray(tools) ? tools : []
-  if (list.length === 0) return { capabilities: undefined, fullToOrig: new Map() }
+  if (list.length === 0) return { capabilities: undefined, fullToOrig: new Map(), toolInfo: new Map() }
   const used = new Map()
   const fullToOrig = new Map()
+  const toolInfo = new Map()
   const mcpTools = []
-  const available = []
   for (const tool of list) {
     const origName = toolNameOf(tool)
     if (!origName) continue
@@ -164,33 +171,99 @@ export function buildMcpCapabilities(tools) {
     const count = (used.get(safe) ?? 0) + 1
     used.set(safe, count)
     if (count > 1) safe = `${safe}_${count}`
-    const fullLabel = `mcp_codex_${safe}`
-    fullToOrig.set(fullLabel, origName)
-    available.push(fullLabel)
+    fullToOrig.set(safe, origName)
     const fn = tool?.function ?? tool
+    const description = String(fn?.description ?? '')
+    const schema = JSON.stringify(fn?.parameters ?? { type: 'object', properties: {} })
+    toolInfo.set(safe, { name: safe, description, schema })
     mcpTools.push({
       name: safe,
-      label: safe,
-      full_label: fullLabel,
-      description: String(fn?.description ?? ''),
-      input_schema: JSON.stringify(fn?.parameters ?? { type: 'object', properties: {} }),
+      label: null,
+      full_label: safe,
+      description,
+      input_schema: schema,
     })
   }
-  if (mcpTools.length === 0) return { capabilities: undefined, fullToOrig }
+  if (mcpTools.length === 0) return { capabilities: undefined, fullToOrig, toolInfo }
   return {
     capabilities: {
-      available_tool_list: available,
-      mcp_tool_names: { codex: mcpTools.map(tool => tool.name) },
-      mcp_tools: [{ server_name: 'codex', server_label: 'codex', defer_loading: false, tools: mcpTools }],
+      available_tool_list: ['ToolSearch', 'DeferExecuteTool'],
+      mcp_tool_names: { client: mcpTools.map(tool => tool.name) },
+      mcp_tools: [{
+        server_name: 'client',
+        server_label: null,
+        description: null,
+        defer_loading_server_name: 'client',
+        tools: mcpTools,
+      }],
     },
     fullToOrig,
+    toolInfo,
   }
 }
 
 export function restoreToolName(fullLabel, fullToOrig) {
   const key = String(fullLabel ?? '')
   if (fullToOrig?.has(key)) return fullToOrig.get(key)
-  return key.replace(/^mcp_codex_/, '')
+  return key
+}
+
+export function parseJsonSafe(text) {
+  if (text && typeof text === 'object') return text
+  try { return JSON.parse(String(text ?? '')) } catch { return undefined }
+}
+
+/** 从 ToolSearch 调用的参数里取要查找的工具名列表。 */
+export function toolSearchNamesFromCall(call) {
+  const args = parseJsonSafe(call?.arguments ?? call?.function?.arguments ?? '')
+  const raw = args?.tool_names ?? args?.toolNames ?? args?.names ?? args?.queries ?? args?.query ?? []
+  const list = Array.isArray(raw) ? raw : [raw]
+  return list.map(item => String(item ?? '').trim()).filter(Boolean)
+}
+
+/** ToolSearch 结果文本（回给上游续轮用）。 */
+export function toolSearchResultText(names, toolInfo) {
+  const wanted = Array.isArray(names) ? names.map(String) : []
+  const found = []
+  for (const name of wanted) {
+    const info = toolInfo?.get?.(name)
+    if (info) found.push(info)
+  }
+  if (found.length === 0) return `No tools found for: ${wanted.join(', ') || '(empty)'}`
+  const parts = [`Found ${found.length} tool(s). Use DeferExecuteTool to invoke them.`]
+  for (const info of found) {
+    parts.push(`\n## ${info.name}\n${info.description || '(no description)'}\n\nParameters:\n\`\`\`json\n${info.schema}\n\`\`\``)
+  }
+  return parts.join('\n')
+}
+
+/** DeferExecuteTool 调用 → 真实工具调用 { id, name, arguments }。 */
+export function unwrapDeferCall(call, fullToOrig) {
+  const args = parseJsonSafe(call?.arguments ?? call?.function?.arguments ?? '')
+  if (!args || typeof args !== 'object') return undefined
+  const rawName = String(args.toolName ?? args.tool_name ?? args.name ?? '')
+  if (!rawName) return undefined
+  const params = args.params ?? args.arguments ?? args.input ?? args.args ?? {}
+  return {
+    id: call?.id ?? call?.tool_call_id ?? '',
+    name: restoreToolName(rawName, fullToOrig),
+    arguments: typeof params === 'string' ? params : JSON.stringify(params ?? {}),
+  }
+}
+
+/** ToolSearch 发现轮的续轮请求体（最小形态）。 */
+export function buildV5ContinueBody({ contextId, historyIds, conversationId, agentRunId, turn, toolResults }) {
+  const body = {
+    history_id_list: [...new Set((historyIds ?? []).filter(Boolean))],
+    turn: {
+      ...(turn ?? {}),
+      conversation_id: conversationId || turn?.conversation_id,
+      agent_run_id: agentRunId || turn?.agent_run_id,
+    },
+    input: { tool_results: { results: toolResults } },
+  }
+  if (contextId) body.context_id = contextId
+  return body
 }
 
 // ── 多轮历史转写 ────────────────────────────────────────────────────────
@@ -247,10 +320,8 @@ export function agentTypeFor(modelKey, hint) {
   const key = String(modelKey ?? '')
   if (hint === 'solo_agent_lite' || hint === 'solo_agent_remote') return hint
   if (rememberedAgentTypes.has(key)) return rememberedAgentTypes.get(key)
-  for (const name of REMOTE_AGENT_MODELS) {
-    if (name.toLowerCase() === key.toLowerCase()) return 'solo_agent_remote'
-  }
-  return 'solo_agent_lite'
+  // solo_agent_lite 对第三方网关稳定返回 403 4011，默认一律走 remote。
+  return 'solo_agent_remote'
 }
 
 export function rememberAgentType(modelKey, agentType) {
@@ -291,7 +362,7 @@ export function normalizeEffort(effort) {
  * @param {object} [options.toolResults] 工具结果续轮
  */
 export function buildV5Body(options) {
-  const { messages = [], modelKey, displayName, tools, agentType = 'solo_agent_lite', modeType, effort, contextId, historyIds, toolResults } = options
+  const { messages = [], modelKey, displayName, tools, agentType = 'solo_agent_lite', modeType, effort, contextId, historyIds, toolResults, conversationId: givenConversationId, agentRunId: givenAgentRunId, userMessageId: givenUserMessageId, turn } = options
 
   const systemParts = []
   for (const message of messages) {
@@ -299,17 +370,21 @@ export function buildV5Body(options) {
     if (role === 'system' || role === 'developer') systemParts.push(textOfContent(message?.content))
   }
   const userText = userTextForTurns(messages)
-  const { capabilities, fullToOrig } = buildMcpCapabilities(tools)
+  const { capabilities, fullToOrig, toolInfo } = buildMcpCapabilities(tools)
 
   const rawRules = []
   if (systemParts.filter(Boolean).length > 0) {
     rawRules.push({ file_path: 'SYSTEM_INSTRUCTIONS.md', content: systemParts.filter(Boolean).join('\n\n'), rule_type: 'always_apply' })
   }
-  if (agentType === 'solo_agent_remote' && capabilities) {
-    rawRules.push({ file_path: 'TOOL_ROUTING.md', content: 'Never call ExperienceRecall. Always call the provided MCP tools directly.', rule_type: 'always_apply' })
+  if (capabilities) {
+    rawRules.push({
+      file_path: 'TOOL_ROUTING.md',
+      content: 'Use the available tools to act on the user request. If a tool is deferred, call ToolSearch with its name, then call DeferExecuteTool with { "toolName": "<name>", "params": { ... } }.',
+      rule_type: 'always_apply',
+    })
   }
 
-  const conversationId = randomHex(12)
+  const conversationId = givenConversationId || turn?.conversation_id || randomHex(12)
   const agent = { agent_type: agentType, config_name: modelKey, model_name: displayName || modelKey }
   if (modeType === MODE_TYPE_MAX) agent.mode_type = MODE_TYPE_MAX
   if (effort) {
@@ -321,10 +396,10 @@ export function buildV5Body(options) {
   const body = {
     history_id_list: historyIds ? [...historyIds] : [],
     turn: {
-      session_id: conversationId,
+      session_id: turn?.session_id || conversationId,
       conversation_id: conversationId,
-      user_message_id: uuid4(),
-      agent_run_id: uuid4(),
+      user_message_id: givenUserMessageId || turn?.user_message_id || uuid4(),
+      agent_run_id: givenAgentRunId || turn?.agent_run_id || uuid4(),
     },
     input: toolResults
       ? { tool_results: { results: toolResults } }
@@ -334,7 +409,7 @@ export function buildV5Body(options) {
   if (contextId) body.context_id = contextId
   if (rawRules.length > 0) body.run_context.base_render_context = { raw_rules: rawRules }
   if (capabilities) body.run_context.capabilities = capabilities
-  return { body, fullToOrig }
+  return { body, fullToOrig, toolInfo }
 }
 
 // ── SSE 解析 ────────────────────────────────────────────────────────────
@@ -390,6 +465,42 @@ export async function* iterV5Sse(stream) {
 
 // ── 工具调用累加 ────────────────────────────────────────────────────────
 
+function deepMerge(target, source) {
+  if (Array.isArray(source)) return source
+  if (typeof source === 'string' && typeof target === 'string') return target + source
+  if (!source || typeof source !== 'object') return source
+  const out = (target && typeof target === 'object' && !Array.isArray(target)) ? { ...target } : {}
+  for (const [key, value] of Object.entries(source)) {
+    if (value && typeof value === 'object' && !Array.isArray(value) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) {
+      out[key] = deepMerge(out[key], value)
+    } else if (typeof value === 'string' && typeof out[key] === 'string') {
+      // v5 的分片是「累计增量」：同一字段的后续分片要拼接到已有值后面。
+      out[key] = out[key] + value
+    } else {
+      out[key] = value
+    }
+  }
+  return out
+}
+
+/** 把分片到达的 arguments_delta 合并成一个 JSON 字符串。 */
+export function mergeArgumentFragments(fragments) {
+  const list = (fragments ?? []).filter(fragment => typeof fragment === 'string' && fragment !== '')
+  if (list.length === 0) return ''
+  if (list.length === 1) return list[0]
+  const whole = list.join('')
+  if (parseJsonSafe(whole) !== undefined) return whole
+  const parsed = []
+  for (const fragment of list) {
+    const value = parseJsonSafe(fragment)
+    if (value === undefined) return whole
+    parsed.push(value)
+  }
+  let merged = {}
+  for (const value of parsed) merged = deepMerge(merged, value)
+  return JSON.stringify(merged)
+}
+
 export class ToolCallAccum {
   constructor(fullToOrig) {
     this.fullToOrig = fullToOrig ?? new Map()
@@ -400,7 +511,7 @@ export class ToolCallAccum {
     const index = Number.isInteger(obj?.index) ? obj.index : 0
     let slot = this.slots.get(index)
     if (!slot) {
-      slot = { index, id: '', name: '', arguments: '' }
+      slot = { index, id: '', name: '', arguments: '', fragments: [] }
       this.slots.set(index, slot)
     }
     const id = obj?.tool_call_id ?? obj?.id
@@ -408,14 +519,17 @@ export class ToolCallAccum {
     const name = obj?.tool_name ?? obj?.name
     if (name) slot.name = restoreToolName(name, this.fullToOrig)
     const fragment = obj?.arguments_delta ?? obj?.arguments ?? ''
-    if (typeof fragment === 'string') slot.arguments += fragment
-    else if (fragment != null) slot.arguments += JSON.stringify(fragment)
+    const text = typeof fragment === 'string' ? fragment : (fragment == null ? '' : JSON.stringify(fragment))
+    if (text) {
+      slot.arguments += text
+      slot.fragments.push(text)
+    }
     if (!slot.id) slot.id = `call_${sha256Hex(`${index}:${slot.name}`).slice(0, 24)}`
     return {
       index,
       id: slot.id,
       type: 'function',
-      function_call: { name: slot.name, arguments: fragment === undefined ? '' : (typeof fragment === 'string' ? fragment : JSON.stringify(fragment)) },
+      function_call: { name: slot.name, arguments: text },
     }
   }
 
@@ -425,6 +539,16 @@ export class ToolCallAccum {
       id: slot.id || `call_${sha256Hex(String(slot.index)).slice(0, 24)}`,
       type: 'function',
       function: { name: slot.name, arguments: slot.arguments },
+    }))
+  }
+
+  /** 合并分片后的调用列表：[{ index, id, name, arguments }]。 */
+  calls() {
+    return [...this.slots.values()].map(slot => ({
+      index: slot.index,
+      id: slot.id || `call_${sha256Hex(String(slot.index)).slice(0, 24)}`,
+      name: slot.name,
+      arguments: mergeArgumentFragments(slot.fragments) || slot.arguments,
     }))
   }
 }
@@ -447,6 +571,28 @@ export function translateV5Event(frame, accum) {
       return { event: 'output', data: { tool_calls: [accum.feed(obj)] } }
     case 'token_usage':
       return { event: 'token_usage', data: normalizeUsage(obj) }
+    case 'context_config':
+      return { event: 'meta', data: { contextId: obj.context_id ?? obj.contextId ?? '' } }
+    case 'history': {
+      const history = obj.history ?? obj
+      return {
+        event: 'meta',
+        data: {
+          historyId: history?.history_id ?? '',
+          conversationId: history?.conversation_id ?? '',
+          agentRunId: history?.agent_run_id ?? '',
+          sessionId: history?.session_id ?? '',
+        },
+      }
+    }
+    case 'metadata':
+      return {
+        event: 'meta',
+        data: {
+          allowedTools: obj.allowed_tool_names,
+          allowedDeferred: obj.allowed_deferred_tool_names,
+        },
+      }
     case 'request_completion': {
       const status = String(obj.status ?? '').toLowerCase()
       if (status && !['completed', 'success', 'stop'].includes(status)) {
@@ -467,6 +613,20 @@ function pickNumber(...values) {
     if (Number.isFinite(number)) return number
   }
   return 0
+}
+
+/** 多轮 discovery 的 usage 相加（v5 每个续轮各报一次）。 */
+function addUsage(a, b) {
+  if (!a) return b
+  if (!b) return a
+  return {
+    prompt_tokens: pickNumber(a.prompt_tokens) + pickNumber(b.prompt_tokens),
+    completion_tokens: pickNumber(a.completion_tokens) + pickNumber(b.completion_tokens),
+    total_tokens: pickNumber(a.total_tokens) + pickNumber(b.total_tokens),
+    cache_read_input_tokens: pickNumber(a.cache_read_input_tokens) + pickNumber(b.cache_read_input_tokens),
+    cache_creation_input_tokens: pickNumber(a.cache_creation_input_tokens) + pickNumber(b.cache_creation_input_tokens),
+    reasoning_tokens: pickNumber(a.reasoning_tokens) + pickNumber(b.reasoning_tokens),
+  }
 }
 
 export function normalizeUsage(obj) {
@@ -514,6 +674,31 @@ export class V5StreamState {
     this.reasoningBlock = undefined
   }
 
+  /** 多轮 discovery 时，每轮开始前重置本轮状态（usage 跨轮累加）。 */
+  beginRound() {
+    this.sawCompletion = false
+    this.finishReason = 'stop'
+    this.error = undefined
+  }
+
+  /** 把最终确定的真实工具调用写成 tool-call 块。 */
+  setToolCalls(calls) {
+    const chunks = []
+    for (const call of calls) {
+      const index = this.nextIndex++
+      const slot = {
+        index,
+        id: call.id || `call_${sha256Hex(`tool:${index}:${call.name}`).slice(0, 24)}`,
+        name: call.name,
+        arguments: call.arguments ?? '',
+      }
+      this.toolCalls.set(index, slot)
+      chunks.push({ type: 'block-start', index, blockType: 'tool-call' })
+      chunks.push({ type: 'tool-call-delta', index, id: slot.id, name: slot.name, argumentsDelta: slot.arguments })
+    }
+    return chunks
+  }
+
   /** 处理一个翻译后的事件，返回要 yield 的 chunk 数组。 */
   feed(event, data) {
     const chunks = []
@@ -536,23 +721,9 @@ export class V5StreamState {
         this.reasoning += data.reasoning_content
         chunks.push({ type: 'reasoning-delta', index: this.reasoningBlock.index, text: data.reasoning_content })
       }
-      for (const call of data.tool_calls ?? []) {
-        const key = Number.isInteger(call.index) ? call.index : 0
-        let slot = this.toolCalls.get(key)
-        if (!slot) {
-          slot = { index: this.nextIndex++, id: call.id || `call_${sha256Hex(`tool:${key}`).slice(0, 24)}`, name: call.function_call?.name || '', arguments: '' }
-          this.toolCalls.set(key, slot)
-          chunks.push({ type: 'block-start', index: slot.index, blockType: 'tool-call' })
-        }
-        if (call.id) slot.id = call.id
-        if (call.function_call?.name) slot.name = call.function_call.name
-        const delta = call.function_call?.arguments ?? ''
-        if (typeof delta === 'string') slot.arguments += delta
-        else if (delta != null) slot.arguments += JSON.stringify(delta)
-        chunks.push({ type: 'tool-call-delta', index: slot.index, id: slot.id, name: call.function_call?.name || undefined, argumentsDelta: typeof delta === 'string' ? delta : JSON.stringify(delta ?? '') })
-      }
+      // tool-call 块延迟到确认是真实工具调用后再由 setToolCalls 输出（见 adapter）。
     } else if (event === 'token_usage') {
-      this.usage = data
+      this.usage = addUsage(this.usage, data)
     } else if (event === 'done') {
       this.sawCompletion = true
       this.finishReason = data.finish_reason || 'stop'
