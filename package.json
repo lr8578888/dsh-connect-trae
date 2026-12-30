@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-trae",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Tree反代 — TRAE CN 独立反代插件，走 /api/agent/v5/generate + CN 设备号派生（规避 4011），多账号独立存储与轮换，接入 DSH 模型菜单",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "docs",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,74 @@
+# Tree反代（@local/dsh-trae）
+
+把 **TRAE CN / SOLO CN** 账号的模型额度接入 DSH 模型菜单（provider: `trae-cn`，显示名 **Tree反代**）。
+
+这是一个独立的 DeepSeek Harness 插件：不依赖任何其它插件，账号与凭据只保存在自己的状态文件里。
+
+## 两个关键设计
+
+| 问题 | 做法 |
+| --- | --- |
+| 多账号互相顶掉 | 账号与凭据存在本插件自己的 `$DSH_HOME/dsh-trae/state.json`（0600），每个账号独立凭据、独立刷新，账号数无上限，不与其他插件共享任何文件 |
+| 反代报 `4011` 非官方客户端 | 走 `POST /api/agent/v5/generate`（明文 JSON + SSE）；`X-Device-Id` 派生为 15 位纯数字、`X-Machine-Id` 派生为 64 位 hex（`cnChatDevice`），请求头对齐 `Trae/3.4.38` |
+
+## 功能
+
+- **模型菜单**：注册 provider `trae-cn`，`listModels` 从 `POST /api/ide/v1/get_detail_param` 拉目录（过滤隐藏/非对话模型），带上下文长度、多模态标记与倍率。
+- **流式对话**：v5 SSE → DSH `StreamChunk`（text / reasoning / tool-call / usage / finish），`usage` 在 `finish` 之前，`inputTokens` 扣减缓存。
+- **工具调用**：DSH 工具 schema → `run_context.capabilities`（`mcp_codex_` 前缀 + 清洗工具名），流内还原原始工具名与 JSON 参数。
+- **多轮 / 工具结果**：历史转写为 `## Conversation Transcript`（上限 120000 字符）；system/developer 进 `run_context.base_render_context.raw_rules`。
+- **账号轮换**：401/403 → 鉴权冷却 1h；429 / 4011（非 U002）→ 限流冷却 30min；失败自动换下一个账号（默认最多 3 个，可配）。
+- **参数自愈**：HTTP 400 先去掉 `mode_type` 重试，再 `solo_agent_lite` → `solo_agent_remote`；HTTP 500 也翻 remote。记住成功过的 agent 类型。
+- **token 自动刷新**：过期或临期 1h 自动 `ExchangeToken`，只更新该账号。
+- **登录**：网页 OAuth（`https://www.trae.cn/authorization?...`，本地回调 `127.0.0.1:18080/authorize`，端口占用时自动换随机端口）。
+- **设置面板**：DSH 设置页新增「Tree反代」分区，支持登录、启用/停用、删除、单刷/全刷、刷新模型目录、粘贴 JSON 导入凭据、改默认 agent 类型 / Max 模式 / 最多尝试账号数。
+
+## 安装
+
+用 DSH 的 plugin_manager 安装本目录（不要手写 profile 的 package.json / cordis.patch.yml）：
+
+```
+plugin_manager install_bundle  <绝对路径>/dsh-connect-trae
+```
+
+安装后设置页会出现「Tree反代」分区；模型菜单里选择 provider `trae-cn` 下的模型即可。
+
+## 使用
+
+1. 打开 DSH 设置 → Tree反代 → 点「登录 TRAE」，在浏览器里完成登录（回调地址 `http://127.0.0.1:18080/authorize`）。
+2. 登录成功后账号出现在列表里，凭据自动保存并开始可调度。
+3. 也可以直接粘贴单账号凭据 JSON 导入（每个账号独立保存，不覆盖其它账号）。
+
+## 状态文件
+
+`$DSH_HOME/dsh-trae/state.json`（默认 `~/.dsh/dsh-trae/state.json`），含 `settings`、`accounts`（每个账号带独立 credential）、`models`、`catalogUpdatedAt`。权限 0600，目录 0700。**该文件含 token，请勿提交或分享。**
+
+## 本地 Web API（同源，仅回环）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/dsh-trae/status` | 账号列表（脱敏）、设置、模型数、进行中的登录 |
+| POST | `/api/dsh-trae/login/start` | 开始登录，返回 `{ loginUrl }` |
+| POST | `/api/dsh-trae/login/cancel` | 取消登录 |
+| POST | `/api/dsh-trae/account/remove` | `{ id }` |
+| POST | `/api/dsh-trae/account/toggle` | `{ id, enabled }` |
+| POST | `/api/dsh-trae/account/refresh` | `{ id }` 单刷，或 `{}` 全刷 |
+| POST | `/api/dsh-trae/catalog/refresh` | 刷新模型目录 |
+| POST | `/api/dsh-trae/account/import` | `{ credential }` 导入凭据 |
+| POST | `/api/dsh-trae/settings` | 改设置 |
+
+## 测试
+
+```bash
+node tests/unit.test.mjs   # 纯逻辑单测，不联网
+node tests/smoke.mjs       # 实测 v5/generate：读 $TRAE_SMOKE_CREDENTIAL 指定的凭据 JSON 文件，状态写临时目录
+```
+
+## 备注
+
+- `4011` 的两种来源：`access_rejected [U002]` 是旧 v3 路由级封禁（本插件不走 v3）；真限流 4011 不带 U002，按账号冷却换号处理。
+- `X-Harness: true` 与官方 UA/版本号是 v5 链路要求的客户端标识，缺一或设备号格式不对都会触发 4011。
+
+## 许可
+
+MIT

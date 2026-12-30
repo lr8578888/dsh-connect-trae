@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Tree Relay",
+    "description": "Bring TRAE CN / SOLO CN model quota into the DSH model menu. Uses the official client's /api/agent/v5/generate channel with CN-derived device ids to avoid 4011, with independent multi-account storage, auto refresh and failover."
+  }
+}

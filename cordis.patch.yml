@@ -1,0 +1,7 @@
+# dsh-trae bundle patch.
+#
+# 一行 insert 挂载 Host 半身; 浏览器半身由 package.json 的 dsh.client 声明。
+- insert:
+    - id: trae
+      name: '@local/dsh-trae'
+      config: {}

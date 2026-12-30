@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Tree反代",
+    "description": "把 TRAE CN / SOLO CN 账号的模型额度接入 DSH 模型菜单（独立插件 dsh-connect-trae）。走官方客户端的 /api/agent/v5/generate 链路并按 CN 口径派生设备号，规避 4011；多账号独立存储、自动刷新、失败轮换。"
+  }
+}
