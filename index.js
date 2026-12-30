@@ -13,8 +13,10 @@ import { startTraeLoginFlow } from './src/oauth.js'
 import { rejectionFor } from './src/trust.js'
 import { fetchCatalog } from './src/catalog.js'
 import { cnChatDevice } from './src/crypto.js'
+import { isReloading, packagePaths, selfReload } from './src/reload.js'
 
 export const name = 'trae'
+export const version = '0.4.0'
 export const inject = ['llm', 'webServer']
 
 const API_PREFIX = '/api/dsh-trae'
@@ -27,6 +29,16 @@ export function apply(ctx, config = {}) {
 
   // 当前进行中的登录流程
   let pendingLogin = null
+
+  const PKG = packagePaths(import.meta.url)
+
+  /** 用磁盘上的新代码替换正在运行的实例（不重启 DSH）。 */
+  async function reloadFromDisk() {
+    if (isReloading()) throw new Error('a reload is already in progress')
+    const result = await selfReload(ctx, { logger, packageUrl: PKG.packageUrl, entryUrl: PKG.entryUrl })
+    if (result.ok) return result
+    throw new Error(result.error)
+  }
 
   // ── LLM provider 注册 ────────────────────────────────────────────────
   const settingsNs = ctx.fiber?.entry?.options?.id ?? name
@@ -79,8 +91,18 @@ export function apply(ctx, config = {}) {
           settings: store.state.settings,
           models: Object.keys(store.models()).length,
           catalogUpdatedAt: store.state.catalogUpdatedAt,
+          version,
+          lastReload: globalThis[Symbol.for('dsh-trae.last-reload')] ?? null,
           pendingLogin: pendingLogin ? { loginUrl: pendingLogin.loginUrl, startedAt: pendingLogin.startedAt } : null,
         })
+        return
+      }
+      if (method === 'POST' && sub === '/reload') {
+        // 后台执行，先回 202，客户端不用等重载完成。
+        send(res, 202, { ok: true, note: 'hot reload started' })
+        setTimeout(() => {
+          reloadFromDisk().catch(error => logger.warn?.(`dsh-trae: hot reload failed (${error?.message ?? error})`))
+        }, 20)
         return
       }
       if (method === 'POST' && sub === '/login/start') {

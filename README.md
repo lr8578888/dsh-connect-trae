@@ -49,7 +49,8 @@ plugin_manager install_bundle  <绝对路径>/dsh-connect-trae
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/dsh-trae/status` | 账号列表（脱敏）、设置、模型数、进行中的登录 |
+| GET | `/api/dsh-trae/status` | 账号列表（脱敏）、设置、模型数、进行中的登录、`version`、`lastReload` |
+| POST | `/api/dsh-trae/reload` | 热重载插件：用磁盘上的新代码替换运行中的实例（202 后台执行，失败回滚旧代码） |
 | POST | `/api/dsh-trae/login/start` | 开始登录，返回 `{ loginUrl }` |
 | POST | `/api/dsh-trae/login/cancel` | 取消登录 |
 | POST | `/api/dsh-trae/account/remove` | `{ id }` |
