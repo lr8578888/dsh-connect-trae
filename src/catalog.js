@@ -1,11 +1,57 @@
 /**
  * 模型目录：POST /api/ide/v1/get_detail_param（function=chat_v3），
- * 解析 config_info_list → { id, displayName, contextWindow, maxWindow, maxMode, multimodal, rate, configName }。
+ * 解析 config_info_list → { id, displayName, contextWindow, maxWindow, maxMode,
+ * multimodal, rate, rateBefore, rateDiscount, configName }。
+ *
+ * 注意：display_contact_config 在上游返回的是 JSON 字符串，需先 JSON.parse。
+ * 积分倍率位于 consumption_rate.data.rate；优惠价位于
+ * activity_discount.data.current.consumption_rate，原价为 before_consumption_rate。
  */
 
 import { TRAE_CATALOG_PATH, TRAE_HOST, catalogHeaders } from './v5.js'
 
 const HIDDEN_NAMES = new Set(['summary', 'fast_apply', 'fast_apply_new', 'title_generation', 'input_optimization'])
+
+function parseJsonMaybe(value) {
+  if (value == null) return {}
+  if (typeof value !== 'string') return typeof value === 'object' ? value : {}
+  try { return JSON.parse(value) } catch { return {} }
+}
+
+function pickNumber(...values) {
+  for (const value of values) {
+    const number = Number(value)
+    if (Number.isFinite(number) && number > 0) return number
+  }
+  return 0
+}
+
+/** 解析一条模型的积分倍率信息。 */
+export function parseRateInfo(item) {
+  const contact = parseJsonMaybe(item?.display_contact_config)
+  const current = contact?.activity_discount?.data?.current ?? {}
+  const offPeak = contact?.activity_discount?.data?.off_peak ?? {}
+  const rate = pickNumber(
+    current?.consumption_rate,
+    contact?.consumption_rate?.data?.rate,
+    current?.discount === 100 ? undefined : undefined,
+  )
+  const rateBefore = pickNumber(
+    current?.before_consumption_rate,
+    contact?.consumption_rate?.data?.rate,
+  )
+  const rateDiscount = pickNumber(
+    current?.consumption_rate,
+    offPeak?.after_consumption_rate,
+  )
+  return {
+    rate: rate || rateBefore || 0,
+    rateBefore,
+    rateDiscount,
+    offPeakRate: pickNumber(offPeak?.after_consumption_rate),
+    hasDiscount: Boolean(contact?.activity_discount?.enable && current?.discount && Number(current.discount) < 100),
+  }
+}
 
 export function parseCatalog(raw) {
   const list = raw?.Result?.config_info_list
@@ -20,7 +66,9 @@ export function parseCatalog(raw) {
     const lower = configName.toLowerCase()
     if (lower.startsWith('custom_model') || HIDDEN_NAMES.has(lower)) continue
     if (item?.config_switch === false) continue
-    const display = item?.display_config ?? item?.displayConfig ?? {}
+    // 顶层 is_invisible_to_user 是官方 IDE 的内部可见性标记；这里保留全部可用模型，
+    // 避免已有会话引用的模型在目录刷新后消失，仅过滤配置占位/内部辅助模型。
+    const display = parseJsonMaybe(item?.display_config)
     if (display?.is_invisible_to_user === true) continue
     if (display?.is_custom_model === true || display?.builder === true) continue
     const id = lower
@@ -28,8 +76,7 @@ export function parseCatalog(raw) {
     const context = item?.context_window_tokens ?? item?.contextWindowTokens ?? {}
     const maxWindow = Number(context.max) || Number(context.dev) || 0
     const contextWindow = Number(context.dev) || maxWindow
-    const rateRaw = item?.display_contact_config?.consumption_rate?.data?.rate
-      ?? display?.consumption_rate?.data?.rate
+    const rateInfo = parseRateInfo(item)
     models[id] = {
       id,
       configName,
@@ -38,10 +85,25 @@ export function parseCatalog(raw) {
       maxWindow,
       maxMode: display?.max_mode === true || display?.maxMode === true,
       multimodal: display?.multimodal === true,
-      rate: Number(rateRaw) || 0,
+      ...rateInfo,
     }
   }
   return models
+}
+
+export function formatRateLabel(model) {
+  if (!model) return ''
+  const rate = Number(model.rate) || 0
+  if (!rate) return ''
+  const before = Number(model.rateBefore) || 0
+  const discount = Number(model.rateDiscount) || 0
+  const pieces = [`x${rate}`]
+  if (before && before !== rate) {
+    pieces.push(`(原价 x${before}`)
+    if (discount && discount !== rate) pieces.push(`, 优惠 x${discount}`)
+    pieces.push(')')
+  }
+  return pieces.join('')
 }
 
 export async function fetchCatalog(credential, { fetcher = fetch, signal } = {}) {

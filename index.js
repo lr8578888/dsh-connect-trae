@@ -4,7 +4,9 @@
  * 注册 DSH LLM provider `trae`，并提供 /api/dsh-trae Web API 管理账号。
  */
 
-import { TraeStore, publicAccount } from './src/state.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { TraeStore, publicAccount, resolveDataDir } from './src/state.js'
 import { TraeAccounts } from './src/accounts.js'
 import { TraeAdapter, ROUTE_MAIN, ROUTE_LABEL } from './src/adapter.js'
 import { startTraeLoginFlow } from './src/oauth.js'
@@ -151,9 +153,79 @@ export function apply(ctx, config = {}) {
         if (typeof body.maxMode === 'boolean') next.maxMode = body.maxMode
         if (typeof body.defaultMaxTokens === 'number') next.defaultMaxTokens = Math.max(0, Math.floor(body.defaultMaxTokens))
         if (typeof body.maxAccountAttempts === 'number') next.maxAccountAttempts = Math.min(20, Math.max(1, Math.floor(body.maxAccountAttempts)))
+        if (typeof body.rotateEveryTurn === 'boolean') next.rotateEveryTurn = body.rotateEveryTurn
         store.state.settings = next
         store.save()
         send(res, 200, { ok: true, settings: next })
+        return
+      }
+      if (method === 'GET' && sub === '/backup') {
+        send(res, 200, {
+          format: 'dsh-trae-backup',
+          version: 1,
+          exportedAt: Date.now(),
+          provider: ROUTE_MAIN,
+          accounts: store.internalAccounts(),
+          settings: store.state.settings,
+          models: store.models(),
+          catalogUpdatedAt: store.state.catalogUpdatedAt,
+        })
+        return
+      }
+      if (method === 'POST' && sub === '/backup/restore') {
+        const body = await readJson(req)
+        const result = store.restoreState(body.data ?? body, { mode: body.mode === 'replace' ? 'replace' : 'merge' })
+        send(res, 200, { ok: true, ...result, accounts: store.listAccounts() })
+        return
+      }
+      if (method === 'GET' && sub === '/backup/list') {
+        const backupDir = path.join(resolveDataDir(), 'backups')
+        let files = []
+        try {
+          files = fs.readdirSync(backupDir)
+            .filter(name => name.endsWith('.json'))
+            .sort()
+            .reverse()
+            .map(name => {
+              const stat = fs.statSync(path.join(backupDir, name))
+              return { name, size: stat.size, mtime: stat.mtimeMs }
+            })
+        } catch {}
+        send(res, 200, { files })
+        return
+      }
+      if (method === 'POST' && sub === '/backup/export-file') {
+        const backupDir = path.join(resolveDataDir(), 'backups')
+        fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 })
+        const file = path.join(backupDir, `trae-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`)
+        const payload = {
+          format: 'dsh-trae-backup',
+          version: 1,
+          exportedAt: Date.now(),
+          provider: ROUTE_MAIN,
+          accounts: store.internalAccounts(),
+          settings: store.state.settings,
+          models: store.models(),
+          catalogUpdatedAt: store.state.catalogUpdatedAt,
+        }
+        fs.writeFileSync(file, JSON.stringify(payload, null, 2), { mode: 0o600 })
+        send(res, 200, { ok: true, path: file, count: payload.accounts.length })
+        return
+      }
+      if (method === 'POST' && sub === '/backup/import-file') {
+        const body = await readJson(req)
+        const source = String(body.path ?? '').trim()
+        if (!source) { send(res, 400, { error: 'path required' }); return }
+        const resolved = path.resolve(source)
+        const backupDir = path.resolve(path.join(resolveDataDir(), 'backups'))
+        if (!resolved.startsWith(backupDir + path.sep)) {
+          send(res, 400, { error: '只能导入 backups 目录内的备份文件' })
+          return
+        }
+        const raw = fs.readFileSync(resolved, 'utf8')
+        const parsed = JSON.parse(raw)
+        const result = store.restoreState(parsed, { mode: body.mode === 'replace' ? 'replace' : 'merge' })
+        send(res, 200, { ok: true, ...result, accounts: store.listAccounts() })
         return
       }
       if (method === 'POST' && sub === '/account/import') {

@@ -26,6 +26,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   defaultMaxTokens: 0,
   /** 失败时最多尝试的账号数 */
   maxAccountAttempts: 3,
+  /** 每次对话自动轮换池内账号（关闭则优先复用最近使用的账号） */
+  rotateEveryTurn: true,
 })
 
 export function emptyState() {
@@ -36,6 +38,8 @@ export function emptyState() {
     models: {},
     /** 模型目录上次拉取时间 */
     catalogUpdatedAt: 0,
+    /** 轮换游标（账号数组下标，持久化以便重启后继续轮转） */
+    rotationCursor: 0,
   }
 }
 
@@ -57,6 +61,7 @@ export class TraeStore {
       base.accounts = Array.isArray(parsed.accounts) ? parsed.accounts : []
       base.models = parsed.models && typeof parsed.models === 'object' ? parsed.models : {}
       base.catalogUpdatedAt = Number(parsed.catalogUpdatedAt) || 0
+      base.rotationCursor = Number(parsed.rotationCursor) || 0
       this.state = base
     } catch {
       // 首次启动或文件损坏: 用默认值
@@ -146,6 +151,67 @@ export class TraeStore {
   }
 
   // ── 模型目录 ──────────────────────────────────────────────────────────
+
+  /** 用备份数据恢复状态（合并或覆盖），返回导入统计。 */
+  restoreState(payload, { mode = 'merge' } = {}) {
+    const backup = payload?.data ?? payload
+    if (!backup || typeof backup !== 'object') throw new Error('备份数据格式无效')
+    const incoming = backup.accounts ?? backup.state?.accounts
+    if (!Array.isArray(incoming)) throw new Error('备份中缺少 accounts 列表')
+    const valid = incoming.filter(item => item && item.credential && String(item.credential.uid ?? item.uid ?? '').trim() && item.credential.access_token)
+    if (valid.length === 0) throw new Error('备份中没有含 uid 与 access_token 的有效账号')
+
+    let added = 0
+    let updated = 0
+    if (mode === 'replace') {
+      this.state.accounts = []
+      this.state.rotationCursor = 0
+    }
+    for (const item of valid) {
+      const credential = { ...item.credential, uid: String(item.credential.uid ?? item.uid) }
+      const existing = this.state.accounts.find(account => account.uid === credential.uid)
+      if (existing) {
+        // 合并时优先保留较新的凭据；显式恢复（replace）时以备份为准
+        if (mode === 'replace' || (Number(credential.expires_at) || 0) >= (Number(existing.credential?.expires_at) || 0)) {
+          existing.credential = { ...existing.credential, ...credential }
+          existing.enabled = item.enabled !== false
+          existing.cooldownUntil = mode === 'replace' ? Number(item.cooldownUntil) || 0 : existing.cooldownUntil ?? 0
+          existing.lastError = mode === 'replace' ? String(item.lastError ?? '') : existing.lastError ?? ''
+          existing.updatedAt = Date.now()
+        }
+        updated += 1
+      } else {
+        const now = Date.now()
+        this.state.accounts.push({
+          id: accountIdFor(credential.uid),
+          uid: credential.uid,
+          credential,
+          enabled: item.enabled !== false,
+          createdAt: Number(item.createdAt) || now,
+          updatedAt: now,
+          lastUsedAt: Number(item.lastUsedAt) || 0,
+          lastError: mode === 'replace' ? String(item.lastError ?? '') : '',
+          cooldownUntil: mode === 'replace' ? Number(item.cooldownUntil) || 0 : 0,
+          agentType: String(item.agentType ?? ''),
+          stats: item.stats && typeof item.stats === 'object'
+            ? { requests: Number(item.stats.requests) || 0, failures: Number(item.stats.failures) || 0 }
+            : { requests: 0, failures: 0 },
+        })
+        added += 1
+      }
+    }
+    const settings = backup.settings ?? backup.state?.settings
+    if (settings && typeof settings === 'object') {
+      this.state.settings = { ...DEFAULT_SETTINGS, ...settings }
+    }
+    const models = backup.models ?? backup.state?.models
+    if (mode === 'replace' && models && typeof models === 'object' && Object.keys(models).length > 0) {
+      this.state.models = models
+      this.state.catalogUpdatedAt = Number(backup.catalogUpdatedAt) || Date.now()
+    }
+    this.save()
+    return { added, updated, total: this.state.accounts.length, mode }
+  }
 
   setModels(models, now = Date.now()) {
     this.state.models = models ?? {}

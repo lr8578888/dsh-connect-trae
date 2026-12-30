@@ -24,10 +24,11 @@ import {
   V5StreamState,
   v5Headers,
 } from '../src/v5.js'
-import { parseCatalog } from '../src/catalog.js'
+import { parseCatalog, parseRateInfo, formatRateLabel } from '../src/catalog.js'
 import { parseTraeCallback, buildTraeLoginUrl } from '../src/oauth.js'
 import { repairToolPairing, toOpenAiMessages } from '../src/messages.js'
 import { TraeStore, publicAccount } from '../src/state.js'
+import { TraeAccounts } from '../src/accounts.js'
 
 const CREDENTIAL = {
   access_token: 'tok',
@@ -308,4 +309,88 @@ test('mapUsage 扣减缓存、防负数', () => {
     inputTokens: 60, outputTokens: 5, totalTokens: 105, cacheReadTokens: 40, cacheWriteTokens: 0, reasoningTokens: 0,
   })
   assert.deepEqual(mapUsage(undefined), { inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 })
+})
+
+test('积分倍率：display_contact_config 为 JSON 字符串时也能解析优惠价与原价', () => {
+  const contact = JSON.stringify({
+    consumption_rate: { data: { rate: '0.22' } },
+    activity_discount: { data: { current: { consumption_rate: '0.11', before_consumption_rate: '0.22' } } },
+  })
+  const info = parseRateInfo({ display_contact_config: contact })
+  assert.equal(info.rate, 0.11)
+  assert.equal(info.rateBefore, 0.22)
+  assert.equal(info.rateDiscount, 0.11)
+  assert.equal(formatRateLabel({ ...info, rate: 0.11 }), 'x0.11(原价 x0.22)')
+})
+
+test('长上下文转录保留尾部最新工具结果与最新用户消息', () => {
+  const messages = [
+    { role: 'user', content: 'A'.repeat(16000) },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'Z'.repeat(20000) + 'TOOL_RESULT_TAIL_' },
+    { role: 'user', content: 'USER_LATEST_TAIL' },
+  ]
+  const text = userTextForTurns(messages)
+  assert.ok(text.includes('TOOL_RESULT_TAIL_'))
+  assert.ok(text.includes('USER_LATEST_TAIL'))
+  assert.ok(text.length <= 160000)
+})
+
+test('V5StreamState: 上游缺少 request_completion 时不能伪装成正常 stop', () => {
+  const state = new V5StreamState()
+  state.feed('output', { response: 'partial' })
+  const chunks = state.finish()
+  const finish = chunks.find(chunk => chunk.type === 'finish')
+  assert.equal(finish.reason.kind, 'error')
+  assert.match(finish.reason.failure.message, /request_completion/)
+})
+
+test('每次对话轮询轮换账号并持久化游标', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-trae-test-'))
+  try {
+    const store = new TraeStore({ dataDir: dir }).load()
+    for (let i = 0; i < 4; i += 1) {
+      store.addAccount({ ...CREDENTIAL, uid: `u-${i}`, access_token: `tok-${i}` })
+    }
+    const accounts = new TraeAccounts({ store })
+    const seen = []
+    for (let i = 0; i < 8; i += 1) {
+      const picked = accounts.roundRobin()
+      assert.equal(picked.length, 4)
+      seen.push(picked[0].uid)
+      accounts.advanceCursor(picked[0])
+    }
+    assert.deepEqual(seen, ['u-0', 'u-1', 'u-2', 'u-3', 'u-0', 'u-1', 'u-2', 'u-3'])
+    const reloaded = new TraeStore({ dataDir: dir }).load()
+    assert.equal(reloaded.state.rotationCursor, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('账号备份恢复：合并去重、覆盖恢复、不泄漏凭据到公开视图', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-trae-test-'))
+  try {
+    const store = new TraeStore({ dataDir: dir }).load()
+    store.addAccount({ ...CREDENTIAL, uid: 'u-1', access_token: 'tok-1', refresh_token: 'rt-1', expires_at: 100 })
+    const backup = {
+      format: 'dsh-trae-backup',
+      version: 1,
+      accounts: [
+        { credential: { ...CREDENTIAL, uid: 'u-1', access_token: 'tok-1-new', refresh_token: 'rt-1-new', expires_at: 999 }, uid: 'u-1', enabled: true },
+        { credential: { ...CREDENTIAL, uid: 'u-2', access_token: 'tok-2', refresh_token: 'rt-2' }, uid: 'u-2', enabled: true },
+      ],
+      settings: { rotateEveryTurn: false },
+    }
+    const merged = store.restoreState(backup, { mode: 'merge' })
+    assert.deepEqual({ added: merged.added, updated: merged.updated, total: merged.total }, { added: 1, updated: 1, total: 2 })
+    assert.equal(store.internalAccounts().find(a => a.uid === 'u-1').credential.access_token, 'tok-1-new')
+    assert.equal(store.state.settings.rotateEveryTurn, false)
+    assert.ok(!JSON.stringify(store.listAccounts()).includes('rt-2'))
+    const replaced = store.restoreState({ accounts: [backup.accounts[1]] }, { mode: 'replace' })
+    assert.equal(replaced.total, 1)
+    assert.equal(store.internalAccounts()[0].uid, 'u-2')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

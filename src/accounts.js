@@ -91,6 +91,35 @@ export class TraeAccounts {
       .sort((a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0))
   }
 
+  /**
+   * 每次对话按轮询游标选一个账号，保证池内每个账号依次被使用；
+   * 游标随内部账号数组推进，不依赖 lastUsedAt（并发/时钟偏差下更稳定）。
+   */
+  roundRobin(excludeIds = new Set()) {
+    const now = Date.now()
+    const all = this.store.internalAccounts()
+    if (all.length === 0) return []
+    const start = ((this.store.state.rotationCursor ?? 0) % all.length + all.length) % all.length
+    const ordered = []
+    for (let offset = 0; offset < all.length; offset += 1) {
+      const account = all[(start + offset) % all.length]
+      if (account.enabled === false || excludeIds.has(account.id)) continue
+      if ((account.cooldownUntil ?? 0) > now) continue
+      ordered.push(account)
+    }
+    return ordered
+  }
+
+  /** 提交本次使用的游标位置（紧随已选账号之后），并持久化。 */
+  advanceCursor(account) {
+    const all = this.store.internalAccounts()
+    const index = all.findIndex(item => item.id === account?.id)
+    if (index >= 0) {
+      this.store.state.rotationCursor = (index + 1) % all.length
+      this.store.save()
+    }
+  }
+
   markUsed(account) {
     account.lastUsedAt = Date.now()
     account.stats = { requests: (account.stats?.requests ?? 0) + 1, failures: account.stats?.failures ?? 0 }

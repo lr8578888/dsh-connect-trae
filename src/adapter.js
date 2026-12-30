@@ -4,7 +4,7 @@
  * 纯 JS 结构化实现，不 import 基类；无任何第三方插件依赖。
  */
 
-import { fetchCatalog } from './catalog.js'
+import { fetchCatalog, formatRateLabel } from './catalog.js'
 import { toOpenAiMessages, repairToolPairing } from './messages.js'
 import {
   agentTypeFor,
@@ -91,7 +91,7 @@ export class TraeAdapter {
       provider,
       id: model.id,
       name: model.displayName || model.id,
-      description: `Tree反代 · ${model.displayName || model.id}${model.rate ? ` · x${model.rate}` : ''}`,
+      description: `Tree反代 · ${model.displayName || model.id}${formatRateLabel(model) ? ` · 积分 ${formatRateLabel(model)}` : ''}`,
       inputModalities: model.multimodal ? ['text', 'image'] : ['text'],
     }))
   }
@@ -143,10 +143,13 @@ export class TraeAdapter {
     const tried = new Set()
     let lastError = null
 
+    const rotateEveryTurn = this.store.state.settings?.rotateEveryTurn !== false
+
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const account = this.pickAccount(tried)
+      const account = this.pickAccount(tried, { rotateEveryTurn, firstAttempt: attempt === 0 })
       if (!account) break
       tried.add(account.id)
+      if (rotateEveryTurn && attempt === 0) this.accounts.advanceCursor(account)
 
       let credential
       try {
@@ -270,15 +273,25 @@ export class TraeAdapter {
         account.cooldownUntil = 0
         this.store.save()
 
-        for (const chunk of state.finish(broken ? { broken: true, failure: { message: 'stream interrupted' } } : {})) yield chunk
+        for (const chunk of state.finish(broken ? { broken: true, failure: { code: 'SERVER', message: 'stream interrupted' } } : {})) yield chunk
         return
       }
     }
 
+    if (rotateEveryTurn && tried.size > 0) {
+      const last = this.store.getAccount([...tried].at(-1))
+      if (last) this.accounts.advanceCursor(last)
+    }
     throw lastError ?? new Error('dsh-trae: 没有可用账号（请先在设置中添加 TRAE 账号）')
   }
 
-  pickAccount(tried) {
+  pickAccount(tried, { rotateEveryTurn = false, firstAttempt = false } = {}) {
+    if (rotateEveryTurn && firstAttempt) {
+      const ordered = this.accounts.roundRobin(tried)
+      if (ordered.length > 0) return ordered[0]
+      const fallback = this.store.internalAccounts().find(account => account.enabled !== false && !tried.has(account.id))
+      return fallback ?? undefined
+    }
     const candidates = this.accounts.candidates(tried)
     if (candidates.length > 0) return candidates[0]
     const fallback = this.store.internalAccounts().filter(account => account.enabled !== false && !tried.has(account.id))

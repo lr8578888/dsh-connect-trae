@@ -60,6 +60,17 @@ window.__ModuleLoader__.load({
         maxMode: 'Max 模式（mode_type=2）',
         maxModeHint: '仅对支持 Max 的模型生效，会扩大上下文上限。',
         maxAttempts: '失败时最多尝试账号数',
+        rotateEveryTurn: '每次对话自动轮换账号',
+        rotateEveryTurnHint: '按池内顺序轮流使用账号，避免长期压在同一个账号上。',
+        backup: '账号备份与恢复',
+        backupExport: '导出备份',
+        backupExporting: '导出中…',
+        backupImport: '从文件恢复',
+        backupImporting: '恢复中…',
+        backupHint: '备份包含全部账号凭据（含 refresh_token），文件权限 0600，仅保存在本机插件目录 ~/.dsh/dsh-trae/backups/；恢复时默认合并去重，不覆盖已有账号。',
+        backupList: '已有备份文件',
+        backupRestore: '恢复',
+        noBackups: '暂无备份文件',
         save: '保存设置',
         saved: '已保存',
         cooldown: '冷却中',
@@ -116,6 +127,17 @@ window.__ModuleLoader__.load({
         maxMode: 'Max mode (mode_type=2)',
         maxModeHint: 'Only applies to Max-capable models; raises the context limit.',
         maxAttempts: 'Max accounts to try on failure',
+        rotateEveryTurn: 'Rotate accounts every conversation',
+        rotateEveryTurnHint: 'Use pool accounts round-robin to avoid overloading a single account.',
+        backup: 'Account backup & restore',
+        backupExport: 'Export backup',
+        backupExporting: 'Exporting…',
+        backupImport: 'Restore from file',
+        backupImporting: 'Restoring…',
+        backupHint: 'Backups contain all credentials (including refresh_token) with mode 0600, stored under ~/.dsh/dsh-trae/backups/. Restore merges by uid by default without overwriting existing accounts.',
+        backupList: 'Existing backups',
+        backupRestore: 'Restore',
+        noBackups: 'No backup files yet',
         save: 'Save settings',
         saved: 'Saved',
         cooldown: 'Cooling down',
@@ -224,6 +246,7 @@ window.__ModuleLoader__.load({
 .tr_link{font-size:12px;word-break:break-all;color:var(--dsw-alias-state-business-primary)}
 .tr_err{margin:0;font-size:12px;color:var(--dsw-alias-state-error-primary);white-space:pre-wrap;word-break:break-word}
 .tr_ok{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary,var(--dsw-alias-label-secondary))}
+.tr_rate{font-size:11px;color:var(--dsw-alias-state-business-primary);font-weight:600}
 `
 
     function fmtTime(ms) {
@@ -258,6 +281,7 @@ window.__ModuleLoader__.load({
       const [copied, setCopied] = useState(false)
       const [draft, setDraft] = useState(null)
       const [importText, setImportText] = useState('')
+      const [backups, setBackups] = useState([])
 
       const data = state.data
 
@@ -267,6 +291,7 @@ window.__ModuleLoader__.load({
           defaultAgentType: data.settings?.defaultAgentType ?? 'auto',
           maxMode: data.settings?.maxMode === true,
           maxAccountAttempts: data.settings?.maxAccountAttempts ?? 3,
+          rotateEveryTurn: data.settings?.rotateEveryTurn !== false,
         })
       }, [data])
 
@@ -327,6 +352,25 @@ window.__ModuleLoader__.load({
         reload()
       })
 
+      const exportBackup = () => act('backup-export', async () => {
+        const result = await post('/backup/export-file')
+        setMessage(result.path)
+        reload()
+      })
+
+      const restoreBackup = name => act('backup-restore', async () => {
+        const result = await post('/backup/import-file', { path: name })
+        setMessage(`+${result.added} / ~${result.updated} = ${result.total}`)
+        setBackups(bs => bs.filter(item => item.name !== name))
+        reload()
+      })
+
+      useEffect(() => {
+        let stopped = false
+        api('/backup/list').then(result => { if (!stopped) setBackups(result.files ?? []) }).catch(() => {})
+        return () => { stopped = true }
+      }, [])
+
       if (state.status === 'loading' && !data) {
         return h('div', { className: 'tr_page' }, h('div', { className: 'tr_card' }, h('p', { className: 'tr_hint' }, t('loading'))))
       }
@@ -348,6 +392,7 @@ window.__ModuleLoader__.load({
             h('h3', null, t('accounts')),
             h('div', { className: 'tr_row' },
               h('span', { className: 'tr_hint' }, `${t('catalogCount')}: ${data?.models ?? 0}`),
+              h('span', { className: 'tr_rate' }, '积分倍率已同步'),
               h('button', { type: 'button', className: 'tr_btn mini', disabled: busy === 'catalog', onClick: refreshCatalog }, busy === 'catalog' ? t('catalogRefreshing') : t('refreshCatalog')))),
           accounts.length === 0
             ? h('p', { className: 'tr_hint' }, t('noAccounts'))
@@ -415,7 +460,28 @@ window.__ModuleLoader__.load({
               ' ', t('maxMode')),
             h('span', { className: 'tr_hint' }, t('maxModeHint'))),
           h('div', { className: 'tr_row' },
+            h('label', { className: 'tr_hint' },
+              h('input', {
+                type: 'checkbox',
+                checked: draft?.rotateEveryTurn !== false,
+                onChange: event => setDraft({ ...draft, rotateEveryTurn: event.target.checked }),
+              }),
+              ' ', t('rotateEveryTurn')),
+            h('span', { className: 'tr_hint' }, t('rotateEveryTurnHint'))),
+          h('div', { className: 'tr_row' },
             h('button', { type: 'button', className: 'tr_btn primary', disabled: busy === 'save', onClick: saveSettings }, t('save')))),
+        h('div', { className: 'tr_card' },
+          h('h3', null, t('backup')),
+          h('div', { className: 'tr_row' },
+            h('button', { type: 'button', className: 'tr_btn', disabled: busy !== '', onClick: exportBackup }, busy === 'backup-export' ? t('backupExporting') : t('backupExport'))),
+          h('p', { className: 'tr_hint' }, t('backupHint')),
+          backups.length === 0
+            ? h('p', { className: 'tr_hint' }, t('noBackups'))
+            : h('div', { className: 'tr_field' },
+                h('label', null, t('backupList')),
+                backups.map(file => h('div', { key: file.name, className: 'tr_row' },
+                  h('span', { className: 'tr_hint' }, `${file.name} (${file.size} B · ${fmtTime(file.mtime)})`),
+                  h('button', { type: 'button', className: 'tr_btn mini', disabled: busy !== '', onClick: () => restoreBackup(file.name) }, t('backupRestore')))))),
         message ? h('p', { className: 'tr_err' }, message) : null)
     }
 

@@ -13,15 +13,17 @@
 
 ## 功能
 
-- **模型菜单**：注册 provider `trae-cn`，`listModels` 从 `POST /api/ide/v1/get_detail_param` 拉目录（过滤隐藏/非对话模型），带上下文长度、多模态标记与倍率。
+- **模型菜单**：注册 provider `trae-cn`，`listModels` 从 `POST /api/ide/v1/get_detail_param` 拉目录（过滤配置占位/辅助模型），带上下文长度、多模态标记与**积分倍率**（`display_contact_config` 为 JSON 字符串，解析 `consumption_rate.data.rate` / 活动优惠价 / 原价，模型描述显示 `积分 x0.11(原价 x0.22)`）。
 - **流式对话**：v5 SSE → DSH `StreamChunk`（text / reasoning / tool-call / usage / finish），`usage` 在 `finish` 之前，`inputTokens` 扣减缓存。
+- **异常收尾**：上游未发 `request_completion` 就断开时发 `finish{reason:{kind:'error'}}`（而不是伪装成 `stop`），避免任务半途被误判为完成。
 - **工具调用**：DSH 工具 schema → `run_context.capabilities`（`mcp_codex_` 前缀 + 清洗工具名），流内还原原始工具名与 JSON 参数。
-- **多轮 / 工具结果**：历史转写为 `## Conversation Transcript`（上限 120000 字符）；system/developer 进 `run_context.base_render_context.raw_rules`。
-- **账号轮换**：401/403 → 鉴权冷却 1h；429 / 4011（非 U002）→ 限流冷却 30min；失败自动换下一个账号（默认最多 3 个，可配）。
+- **多轮 / 工具结果**：历史转写为 `## Conversation Transcript`（上限 120000 字符，**保留尾部最新工具结果与最新用户消息**，单条工具输出超长时保留结尾）；system/developer 进 `run_context.base_render_context.raw_rules`。
+- **账号轮换**：默认**每次对话轮询轮换**池内账号（`rotateEveryTurn`，游标持久化）；401/403 → 鉴权冷却 1h；429 / 4011（非 U002）→ 限流冷却 30min；失败自动换下一个账号（默认最多 3 个，可配）。
 - **参数自愈**：HTTP 400 先去掉 `mode_type` 重试，再 `solo_agent_lite` → `solo_agent_remote`；HTTP 500 也翻 remote。记住成功过的 agent 类型。
 - **token 自动刷新**：过期或临期 1h 自动 `ExchangeToken`，只更新该账号。
 - **登录**：网页 OAuth（`https://www.trae.cn/authorization?...`，本地回调 `127.0.0.1:18080/authorize`，端口占用时自动换随机端口）。
-- **设置面板**：DSH 设置页新增「Tree反代」分区，支持登录、启用/停用、删除、单刷/全刷、刷新模型目录、粘贴 JSON 导入凭据、改默认 agent 类型 / Max 模式 / 最多尝试账号数。
+- **账号备份与恢复**：一键导出含全部凭据的备份到 `~/.dsh/dsh-trae/backups/`（0600），在设置面板列出并一键恢复（默认按 uid 合并去重，不覆盖已有账号）。
+- **设置面板**：DSH 设置页新增「Tree反代」分区，支持登录、启用/停用、删除、单刷/全刷、刷新模型目录、粘贴 JSON 导入凭据、改默认 agent 类型 / Max 模式 / 每次对话轮换 / 最多尝试账号数、备份与恢复。
 
 ## 安装
 
@@ -55,7 +57,12 @@ plugin_manager install_bundle  <绝对路径>/dsh-connect-trae
 | POST | `/api/dsh-trae/account/refresh` | `{ id }` 单刷，或 `{}` 全刷 |
 | POST | `/api/dsh-trae/catalog/refresh` | 刷新模型目录 |
 | POST | `/api/dsh-trae/account/import` | `{ credential }` 导入凭据 |
-| POST | `/api/dsh-trae/settings` | 改设置 |
+| POST | `/api/dsh-trae/settings` | 改设置（含 `rotateEveryTurn`） |
+| GET | `/api/dsh-trae/backup` | 导出当前完整账号/设置/目录 JSON |
+| GET | `/api/dsh-trae/backup/list` | 列出本机已保存的备份文件 |
+| POST | `/api/dsh-trae/backup/export-file` | 写入一份备份到 `backups/`（0600） |
+| POST | `/api/dsh-trae/backup/import-file` | `{ path, mode }` 从 `backups/` 恢复 |
+| POST | `/api/dsh-trae/backup/restore` | `{ data, mode }` 直接恢复备份内容 |
 
 ## 测试
 

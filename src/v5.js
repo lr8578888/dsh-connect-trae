@@ -65,6 +65,12 @@ function clip(text, cap, marker) {
   return value.length > cap ? value.slice(0, cap) + marker : value
 }
 
+/** 保留尾部（最新内容）的截断：长工具输出/长转录的结尾通常是关键结果。 */
+function tailClip(text, cap, marker) {
+  const value = String(text ?? '')
+  return value.length > cap ? marker + value.slice(-cap) : value
+}
+
 function toolNameOf(tool) {
   return String(tool?.function?.name ?? tool?.name ?? '')
 }
@@ -191,16 +197,16 @@ export function restoreToolName(fullLabel, fullToOrig) {
 
 function formatTurn(message) {
   const role = String(message?.role ?? '').toLowerCase()
-  const text = clip(textOfContent(message?.content), TRANSCRIPT_TOOL_CAP, '\n...(tool output truncated)...')
+  const text = tailClip(textOfContent(message?.content), TRANSCRIPT_TOOL_CAP, '...(tool output truncated)...\n')
   if (role === 'assistant') {
     const parts = []
-    if (text.trim()) parts.push(text)
+    if (text.trim()) parts.push('Assistant: ' + text)
     for (const call of message.tool_calls ?? []) {
       const name = toolNameOf(call)
       const args = serializeToolArgs(call?.function?.arguments ?? call?.arguments, TRANSCRIPT_ARGS_CAP)
       parts.push(`Assistant [tool_call ${name}(${call?.id ?? ''})]: ${args}`)
     }
-    return `Assistant: ${parts.join('\n') || '(empty)'}`
+    return parts.join('\n') || 'Assistant: (empty)'
   }
   if (role === 'tool') {
     const name = message?.name ?? message?.tool_call_id ?? ''
@@ -213,14 +219,24 @@ function formatTurn(message) {
 export function userTextForTurns(messages) {
   const turns = (messages ?? []).filter(message => !['system', 'developer'].includes(String(message?.role ?? '').toLowerCase()))
   if (turns.length === 0) return ''
-  if (turns.length === 1 && turns[0].role === 'user') return textOfContent(turns[0].content)
-  const formatted = turns.map(formatTurn).join('\n\n')
-  const transcript = clip(formatted, TRANSCRIPT_MAX_CHARS, '\n...(transcript truncated)...')
   const last = turns[turns.length - 1]
-  if (String(last?.role).toLowerCase() === 'tool') {
-    return `## Conversation Transcript\n\n${transcript}\n\nContinue directly from the latest tool outputs above.`
+  const lastRole = String(last?.role ?? '').toLowerCase()
+  if (turns.length === 1 && lastRole === 'user') return textOfContent(turns[0].content)
+  const parts = turns.slice(0, -1).map(formatTurn).filter(Boolean)
+  let transcript = parts.join('\n\n')
+  if (transcript.length > TRANSCRIPT_MAX_CHARS) {
+    transcript = transcript.slice(-TRANSCRIPT_MAX_CHARS)
   }
-  return `## Conversation Transcript\n\n${transcript}\n\nRespond to the latest user message above.`
+  if (lastRole === 'user') {
+    const tail = 'User (latest): ' + (textOfContent(last?.content) || '')
+    if (transcript) {
+      return `## Conversation Transcript\n\n${transcript}\n\n${tail}\n\nRespond to the latest user message above.`
+    }
+    return tail.replace(/^User \(latest\): /, '')
+  }
+  const lastTurn = formatTurn(last)
+  if (lastTurn) transcript = transcript ? `${transcript}\n\n${lastTurn}` : lastTurn
+  return `## Conversation Transcript\n\n${transcript}\n\nContinue directly from the latest tool outputs above.`
 }
 
 // ── agent type / effort ─────────────────────────────────────────────────
@@ -492,6 +508,7 @@ export class V5StreamState {
     this.toolCalls = new Map() // upstream index → { index, id, name, arguments }
     this.usage = undefined
     this.finishReason = 'stop'
+    this.sawCompletion = false
     this.error = undefined
     this.textBlock = undefined
     this.reasoningBlock = undefined
@@ -537,6 +554,7 @@ export class V5StreamState {
     } else if (event === 'token_usage') {
       this.usage = data
     } else if (event === 'done') {
+      this.sawCompletion = true
       this.finishReason = data.finish_reason || 'stop'
     } else if (event === 'error') {
       this.error = data
@@ -555,6 +573,12 @@ export class V5StreamState {
       chunks.push({ type: 'block-end', index: slot.index, block: { type: 'tool-call', id: slot.id, name: slot.name, arguments: slot.arguments } })
     }
     chunks.push({ type: 'usage', usage: mapUsage(this.usage) })
+    // 若已收到逐帧错误（event: error）但没有 request_completion，也视为失败收尾，
+    // 避免把上游错误静默当成正常 stop 完成。
+    if (!this.sawCompletion && !this.error) {
+      broken = true
+      failure = failure ?? { code: 'SERVER', message: '上游 SSE 流缺少 request_completion，连接提前结束' }
+    }
     if (broken || failure) {
       chunks.push({ type: 'finish', reason: { kind: 'error', failure: failure ?? { message: 'stream interrupted' } } })
       return chunks
