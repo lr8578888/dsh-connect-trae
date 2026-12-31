@@ -16,7 +16,8 @@
  */
 
 import fs from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 
 let inFlight = null
@@ -26,14 +27,29 @@ export function isReloading() {
   return inFlight !== null
 }
 
+/**
+ * 从任意模块 URL 找到所属安装包目录：向上查找最近的 package.json。
+ * 不能用固定 `../`，因为从 index.js 调用时 `../` 会跑到包外。
+ */
+function findPackageDir(moduleUrl) {
+  let dir = fileURLToPath(new URL('./', moduleUrl))
+  for (let i = 0; i < 12; i += 1) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new Error(`cannot locate package.json above ${moduleUrl}`)
+}
+
 /** 安装包目录，`file://` URL，末尾带斜杠。 */
 export function packageUrlOf(entryModuleUrl) {
-  return new URL('../', entryModuleUrl).href
+  return pathToFileURL(findPackageDir(entryModuleUrl) + path.sep).href
 }
 
 /** 入口文件（index.js）的绝对 `file://` URL。 */
 export function entryUrlOf(entryModuleUrl) {
-  return new URL('../index.js', entryModuleUrl).href
+  return pathToFileURL(path.join(findPackageDir(entryModuleUrl), 'index.js')).href
 }
 
 /** loadCache 里属于本包的所有 key（大小写与 percent-encoding 归一化）。 */

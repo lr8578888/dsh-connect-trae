@@ -16,7 +16,7 @@ import { cnChatDevice } from './src/crypto.js'
 import { isReloading, packagePaths, selfReload } from './src/reload.js'
 
 export const name = 'trae'
-export const version = '0.4.0'
+export const version = '0.5.0'
 export const inject = ['llm', 'webServer']
 
 const API_PREFIX = '/api/dsh-trae'
@@ -35,7 +35,16 @@ export function apply(ctx, config = {}) {
   /** 用磁盘上的新代码替换正在运行的实例（不重启 DSH）。 */
   async function reloadFromDisk() {
     if (isReloading()) throw new Error('a reload is already in progress')
-    const result = await selfReload(ctx, { logger, packageUrl: PKG.packageUrl, entryUrl: PKG.entryUrl })
+    let result
+    try {
+      result = await selfReload(ctx, { logger, packageUrl: PKG.packageUrl, entryUrl: PKG.entryUrl })
+    } catch (error) {
+      result = { ok: false, error: `reload threw: ${error?.message ?? error}`, restored: false }
+    }
+    if (!result.ok) {
+      globalThis[Symbol.for('dsh-trae.last-reload')] = { at: Date.now(), ok: false, error: result.error, restored: result.restored }
+      console.error('dsh-trae: hot reload failed:', result.error)
+    }
     if (result.ok) return result
     throw new Error(result.error)
   }

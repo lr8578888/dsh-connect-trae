@@ -10,10 +10,12 @@ import {
   agentTypeFor,
   buildV5Body,
   buildV5ContinueBody,
+  buildV5FollowUpBody,
   iterV5Sse,
   MODE_TYPE_MAX,
   normalizeEffort,
   rememberAgentType,
+  textOfContent,
   ToolCallAccum,
   toolSearchNamesFromCall,
   toolSearchResultText,
@@ -24,7 +26,8 @@ import {
   v5Headers,
   V5StreamState,
 } from './v5.js'
-import { uuid4 } from './crypto.js'
+import { sha256Hex, uuid4 } from './crypto.js'
+import { TraeV5Sessions } from './sessions.js'
 
 export const ROUTE_MAIN = 'trae-cn'
 export const ROUTE_LABEL = 'Tree反代'
@@ -33,6 +36,8 @@ const CATALOG_TTL_MS = 60 * 60 * 1000
 const RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000
 const AUTH_COOLDOWN_MS = 60 * 60 * 1000
 const MAX_DISCOVERY_ROUNDS = 10
+const MAX_EMPTY_CONTINUATIONS = 2
+const CONTINUE_TEXT = 'Continue the task from where you left off. If work remains, call the next tool now; do not stop until the task is complete.'
 
 export const FALLBACK_MODELS = {
   'deepseek-v4.1-flash': { id: 'deepseek-v4.1-flash', configName: 'deepseek-v4.1-flash', displayName: 'DeepSeek-V4.1-Flash', contextWindow: 350000, maxWindow: 1000000, maxMode: true, multimodal: true, rate: 0.06 },
@@ -43,12 +48,13 @@ export const FALLBACK_MODELS = {
 }
 
 export class TraeAdapter {
-  constructor({ store, accounts, logger = console, fetcher = fetch }) {
+  constructor({ store, accounts, logger = console, fetcher = fetch, sessions } = {}) {
     this.store = store
     this.accounts = accounts
     this.logger = logger
     this.fetcher = fetcher
     this.catalogPromise = null
+    this.sessions = sessions ?? new TraeV5Sessions()
   }
 
   // ── provider info ────────────────────────────────────────────────────
@@ -134,9 +140,11 @@ export class TraeAdapter {
   // ── 流式调用 ──────────────────────────────────────────────────────────
 
   async *stream(options) {
-    const { model, messages = [], tools, signal, reasoningEffort, system } = options
+    const { model, messages = [], tools, signal, reasoningEffort, system, sessionId, purpose } = options
     const catalog = this.modelCatalog()
     const entry = catalog[model] ?? catalog[String(model).toLowerCase()] ?? FALLBACK_MODELS[model] ?? { id: model, configName: model, displayName: model }
+    const modelKey = entry.configName ?? entry.id ?? model
+    const displayName = entry.displayName ?? entry.id ?? model
 
     const openAiMessages = repairToolPairing(toOpenAiMessages(messages))
     if (typeof system === 'string' && system.trim() !== '' && !openAiMessages.some(m => m.role === 'system')) {
@@ -144,17 +152,34 @@ export class TraeAdapter {
     }
     if (openAiMessages.length === 0) throw new Error('dsh-trae: 消息为空')
 
+    // 原生上下文续轮：同一 DSH session + 模型 + 工具集，沿用 v5 的 context_id/history_id_list。
+    const sessionKey = sessionId && !purpose ? `${sessionId}:${modelKey}` : ''
+    const toolSignature = sha256Hex(JSON.stringify(tools ?? []))
+    const cached = sessionKey ? this.sessions.get(sessionKey) : undefined
+    const usableCache = cached && cached.toolSignature === toolSignature ? cached : undefined
+    const { trailingTools, lastTurn, userCount } = analyzeTurns(openAiMessages)
+
     const maxAttempts = Math.max(1, Number(this.store.state.settings?.maxAccountAttempts) || 3)
     const tried = new Set()
     let lastError = null
-
     const rotateEveryTurn = this.store.state.settings?.rotateEveryTurn !== false
+    const isContinuation = Boolean(usableCache)
+    let useCache = Boolean(usableCache)
+    let cacheInvalidated = false
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const account = this.pickAccount(tried, { rotateEveryTurn, firstAttempt: attempt === 0 })
+      let account
+      if (attempt === 0 && useCache && usableCache?.accountId) {
+        const owner = this.store.getAccount(usableCache.accountId)
+        if (owner && owner.enabled !== false && (owner.cooldownUntil ?? 0) <= Date.now()) account = owner
+      }
+      if (!account) {
+        account = this.pickAccount(tried, { rotateEveryTurn, firstAttempt: attempt === 0 && !isContinuation })
+      }
       if (!account) break
       tried.add(account.id)
-      if (rotateEveryTurn && attempt === 0) this.accounts.advanceCursor(account)
+      // 只在全新对话（非续轮、非辅助调用）时推进轮换游标：同一对话内保持账号，v5 上下文才能延续。
+      if (rotateEveryTurn && attempt === 0 && !isContinuation && !purpose) this.accounts.advanceCursor(account)
 
       let credential
       try {
@@ -165,8 +190,6 @@ export class TraeAdapter {
         continue
       }
 
-      const modelKey = entry.configName ?? entry.id ?? model
-      const displayName = entry.displayName ?? entry.id ?? model
       const effort = normalizeEffort(reasoningEffort)
       const preferredAgent = this.store.state.settings?.defaultAgentType
       let agentType = preferredAgent === 'solo_agent_lite' || preferredAgent === 'solo_agent_remote'
@@ -174,10 +197,27 @@ export class TraeAdapter {
         : agentTypeFor(modelKey, account.agentType || undefined)
       let modeType = this.store.state.settings?.maxMode === true && entry.maxMode === true ? MODE_TYPE_MAX : undefined
 
-      // 参数自愈: 400 去 mode_type → 再 lite→remote；500 也尝试 lite→remote。
-      for (let heal = 0; heal < 3; heal += 1) {
-        const { body, fullToOrig, toolInfo } = buildV5Body({ messages: openAiMessages, modelKey, displayName, tools, agentType, modeType, effort })
+      // 续轮是否可用：必须同一个账号持有该 context。
+      let sessionActive = useCache && usableCache && usableCache.accountId === account.id
+        && usableCache.contextId && (usableCache.historyIds?.length ?? 0) > 0
 
+      // 参数自愈: 续轮失效 → fresh transcript；400 去 mode_type → lite→remote；500 也尝试 lite→remote。
+      for (let heal = 0; heal < 6; heal += 1) {
+        const request = this.buildRequest({
+          sessionActive,
+          usableCache,
+          openAiMessages,
+          modelKey,
+          displayName,
+          tools,
+          agentType,
+          modeType,
+          effort,
+          trailingTools,
+          lastTurn,
+          userCount,
+        })
+        const { body, fullToOrig, toolInfo } = request
         let response
         try {
           response = await this.fetcher(`${TRAE_HOST}${TRAE_V5_PATH}`, {
@@ -199,6 +239,14 @@ export class TraeAdapter {
           const code = Number(parsed?.code ?? parsed?.Code ?? 0)
           const message = String(parsed?.message ?? parsed?.Message ?? text ?? '').slice(0, 300)
 
+          // 续轮上下文失效（stale pod / 4001 / 5100013）→ 丢弃缓存，用完整 transcript 重开。
+          if (sessionActive && (status === 400 || status === 403 || status === 404 || status === 410 || code === 4001 || code === 5100013)) {
+            sessionActive = false
+            useCache = false
+            cacheInvalidated = true
+            if (sessionKey) this.sessions.delete(sessionKey)
+            continue
+          }
           if (code === 4011 && agentType === 'solo_agent_lite' && heal < 2) {
             agentType = 'solo_agent_remote'
             rememberAgentType(modelKey, agentType)
@@ -234,25 +282,29 @@ export class TraeAdapter {
           throw new Error(`dsh-trae: 上游 HTTP ${status} ${message}`)
         }
 
-        // SSE 处理（含 ToolSearch 发现轮续轮）
+        // SSE 处理（含 ToolSearch 发现轮续轮 + 空回复自动续写）
         if (!response.body) throw new Error('dsh-trae: 上游未返回流')
 
         const state = new V5StreamState()
         let sawOutput = false
         let rotated = false
         let broken = false
-        let contextId = ''
-        let historyIds = []
-        let conversationId = ''
-        let agentRunId = ''
-        let sessionId = ''
+        let brokenFailure
+        let contextId = request.contextId
+        let historyIds = [...request.historyIds]
+        let conversationId = request.conversationId
+        let agentRunId = request.agentRunId
+        let turnState = { ...request.turn }
         let round = 0
+        let emptyContinues = 0
+        let finalCalls = []
+        let finalRoundText = ''
 
         try {
           while (true) {
             const accum = new ToolCallAccum(fullToOrig)
             state.beginRound()
-            let roundError = null
+            let roundText = ''
 
             for await (const frame of iterV5Sse(response.body)) {
               const translated = translateV5Event(frame, accum)
@@ -260,10 +312,13 @@ export class TraeAdapter {
               if (translated.event === 'meta') {
                 const meta = translated.data ?? {}
                 if (meta.contextId) contextId = meta.contextId
-                if (meta.historyId) historyIds.push(String(meta.historyId))
+                if (meta.historyId) {
+                  const hid = String(meta.historyId)
+                  if (!historyIds.includes(hid)) historyIds.push(hid)
+                }
                 if (meta.conversationId) conversationId = String(meta.conversationId)
                 if (meta.agentRunId) agentRunId = String(meta.agentRunId)
-                if (meta.sessionId) sessionId = String(meta.sessionId)
+                if (meta.sessionId) turnState.session_id = String(meta.sessionId)
                 continue
               }
               if (translated.event === 'error') {
@@ -286,6 +341,7 @@ export class TraeAdapter {
                 throw new Error(`dsh-trae: 上游错误 ${code} ${message.slice(0, 300)}`)
               }
               for (const chunk of state.feed(translated.event, translated.data)) {
+                if (chunk.type === 'text-delta') roundText += chunk.text ?? ''
                 if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') sawOutput = true
                 yield chunk
               }
@@ -311,7 +367,7 @@ export class TraeAdapter {
                 content: toolSearchResultText(toolSearchNamesFromCall(call), toolInfo),
                 is_truncated: false,
               }))
-              const contBody = buildV5ContinueBody({ contextId, historyIds, conversationId, agentRunId, turn: body.turn, toolResults: results })
+              const contBody = buildV5ContinueBody({ contextId, historyIds, conversationId, agentRunId, turn: turnState, toolResults: results })
               let contResponse
               try {
                 contResponse = await this.fetcher(`${TRAE_HOST}${TRAE_V5_PATH}`, {
@@ -334,17 +390,57 @@ export class TraeAdapter {
             }
 
             // 最终工具调用：DeferExecuteTool 解包成真实工具调用，ToolSearch 丢弃。
-            const finalCalls = []
+            finalCalls = []
             for (const call of calls) {
               if (call.name === 'DeferExecuteTool') {
                 const unwrapped = unwrapDeferCall(call, fullToOrig)
-                if (unwrapped) finalCalls.push({ id: call.id || unwrapped.id, name: unwrapped.name, arguments: unwrapped.arguments })
+                if (unwrapped) finalCalls.push({ id: call.id || unwrapped.id, name: unwrapped.name, arguments: unwrapped.arguments, rawName: 'DeferExecuteTool' })
               } else if (call.name === 'ToolSearch') {
                 continue
               } else {
-                finalCalls.push({ id: call.id, name: call.name, arguments: call.arguments })
+                finalCalls.push({ id: call.id, name: call.name, arguments: call.arguments, rawName: call.rawName || call.name })
               }
             }
+            finalRoundText = roundText
+
+            // 退化完成：上游正常 stop，但既没有文本也没有工具调用（常见为只输出了 reasoning）。
+            // 不能让 DSH 把它当成任务完成 —— 先尝试在同一上下文里自动续写。
+            const truncated = ['length', 'max_tokens'].includes(String(state.finishReason ?? ''))
+            if (finalCalls.length === 0 && roundText.trim() === '' && !truncated) {
+              if (emptyContinues < MAX_EMPTY_CONTINUATIONS && contextId && historyIds.length > 0) {
+                emptyContinues += 1
+                round += 1
+                const contBody = buildV5FollowUpBody({
+                  contextId,
+                  historyIds,
+                  conversationId,
+                  agentRunId,
+                  text: CONTINUE_TEXT,
+                })
+                let contResponse
+                try {
+                  contResponse = await this.fetcher(`${TRAE_HOST}${TRAE_V5_PATH}`, {
+                    method: 'POST',
+                    headers: v5Headers(credential, { stream: true, requestId: uuid4() }),
+                    body: JSON.stringify(contBody),
+                    signal,
+                  })
+                } catch (error) {
+                  if (signal?.aborted) throw error
+                  throw new Error(`dsh-trae: 续写网络错误 ${error?.message ?? error}`)
+                }
+                if (!contResponse.ok) {
+                  const text = await contResponse.text().catch(() => '')
+                  throw new Error(`dsh-trae: 续写 HTTP ${contResponse.status} ${text.slice(0, 300)}`)
+                }
+                if (!contResponse.body) throw new Error('dsh-trae: 续写未返回流')
+                response = contResponse
+                continue
+              }
+              broken = true
+              brokenFailure = { code: 'EMPTY_RESPONSE', message: '上游只返回了推理内容，没有文本或工具调用，任务未完成' }
+            }
+
             if (finalCalls.length > 0) {
               for (const chunk of state.setToolCalls(finalCalls)) {
                 sawOutput = true
@@ -371,16 +467,98 @@ export class TraeAdapter {
         account.cooldownUntil = 0
         this.store.save()
 
-        for (const chunk of state.finish(broken ? { broken: true, failure: { code: 'SERVER', message: 'stream interrupted' } } : {})) yield chunk
+        // 更新/清理会话上下文缓存（续轮的基础）。
+        if (sessionKey) {
+          if (!broken && contextId && historyIds.length > 0) {
+            this.sessions.put(sessionKey, {
+              accountId: account.id,
+              contextId,
+              historyIds: [...historyIds],
+              conversationId,
+              agentRunId,
+              turn: {
+                ...turnState,
+                conversation_id: conversationId,
+                agent_run_id: agentRunId,
+              },
+              pendingToolCalls: Object.fromEntries(finalCalls.map(call => [call.id, call.rawName || call.name])),
+              fullToOrig,
+              toolInfo,
+              toolSignature,
+              userCount,
+              finalText: finalRoundText,
+            })
+          } else if (broken) {
+            this.sessions.delete(sessionKey)
+          }
+        }
+
+        for (const chunk of state.finish(broken ? { broken: true, failure: brokenFailure ?? { code: 'SERVER', message: 'stream interrupted' } } : {})) yield chunk
         return
       }
     }
 
-    if (rotateEveryTurn && tried.size > 0) {
+    if (rotateEveryTurn && tried.size > 0 && !isContinuation && !purpose) {
       const last = this.store.getAccount([...tried].at(-1))
       if (last) this.accounts.advanceCursor(last)
     }
     throw lastError ?? new Error('dsh-trae: 没有可用账号（请先在设置中添加 TRAE 账号）')
+  }
+
+  buildRequest({ sessionActive, usableCache, openAiMessages, modelKey, displayName, tools, agentType, modeType, effort, trailingTools, lastTurn, userCount }) {
+    const fresh = () => {
+      const { body, fullToOrig, toolInfo } = buildV5Body({ messages: openAiMessages, modelKey, displayName, tools, agentType, modeType, effort })
+      return {
+        body,
+        fullToOrig,
+        toolInfo,
+        contextId: '',
+        historyIds: [],
+        conversationId: body.turn?.conversation_id ?? '',
+        agentRunId: body.turn?.agent_run_id ?? '',
+        turn: { ...(body.turn ?? {}) },
+      }
+    }
+
+    if (sessionActive && usableCache) {
+      const base = {
+        contextId: usableCache.contextId,
+        historyIds: [...usableCache.historyIds],
+        conversationId: usableCache.conversationId,
+        agentRunId: usableCache.agentRunId,
+        turn: { ...(usableCache.turn ?? {}) },
+        fullToOrig: usableCache.fullToOrig,
+        toolInfo: usableCache.toolInfo,
+      }
+      const pending = usableCache.pendingToolCalls ?? {}
+      if (trailingTools.length > 0 && trailingTools.some(message => pending[String(message.tool_call_id ?? '')])) {
+        const results = trailingTools.map(message => {
+          const tid = String(message.tool_call_id ?? '')
+          const content = String(message.content ?? '')
+          return {
+            tool_call_id: tid,
+            tool_name: pending[tid] || message.name || '',
+            status: message.is_error ? 'error' : 'success',
+            content,
+            output: content,
+            is_truncated: false,
+          }
+        })
+        const body = buildV5ContinueBody({ contextId: base.contextId, historyIds: base.historyIds, conversationId: base.conversationId, agentRunId: base.agentRunId, turn: base.turn, toolResults: results })
+        return { ...base, body }
+      }
+      if (lastTurn?.role === 'user' && userCount > (usableCache.userCount ?? 0)) {
+        const body = buildV5FollowUpBody({
+          contextId: base.contextId,
+          historyIds: base.historyIds,
+          conversationId: base.conversationId,
+          agentRunId: base.agentRunId,
+          text: textOfContent(lastTurn.content) || 'Continue.',
+        })
+        return { ...base, body }
+      }
+    }
+    return fresh()
   }
 
   pickAccount(tried, { rotateEveryTurn = false, firstAttempt = false } = {}) {
@@ -395,6 +573,17 @@ export class TraeAdapter {
     const fallback = this.store.internalAccounts().filter(account => account.enabled !== false && !tried.has(account.id))
     return fallback[0]
   }
+}
+
+function analyzeTurns(messages) {
+  const turns = (messages ?? []).filter(message => !['system', 'developer'].includes(String(message?.role ?? '').toLowerCase()))
+  const trailingTools = []
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role === 'tool') trailingTools.unshift(turns[i])
+    else break
+  }
+  const userCount = turns.filter(message => message.role === 'user').length
+  return { turns, trailingTools, lastTurn: turns[turns.length - 1], userCount }
 }
 
 function safeJson(text) {

@@ -251,6 +251,16 @@ export function unwrapDeferCall(call, fullToOrig) {
   }
 }
 
+/** 保留首部（原始任务目标）与尾部（最新进展），中间截断。 */
+export function keepHeadAndTail(text, cap, headCap = 3000) {
+  const value = String(text ?? '')
+  if (value.length <= cap) return value
+  const marker = '\n...(earlier middle history truncated)...\n'
+  const head = value.slice(0, Math.min(headCap, Math.max(0, cap - marker.length)))
+  const tailLength = Math.max(0, cap - head.length - marker.length)
+  return head + marker + (tailLength > 0 ? value.slice(-tailLength) : '')
+}
+
 /** ToolSearch 发现轮的续轮请求体（最小形态）。 */
 export function buildV5ContinueBody({ contextId, historyIds, conversationId, agentRunId, turn, toolResults }) {
   const body = {
@@ -261,6 +271,27 @@ export function buildV5ContinueBody({ contextId, historyIds, conversationId, age
       agent_run_id: agentRunId || turn?.agent_run_id,
     },
     input: { tool_results: { results: toolResults } },
+  }
+  if (contextId) body.context_id = contextId
+  return body
+}
+
+/**
+ * 新用户消息在已有 v5 上下文上的续轮请求体。
+ *
+ * 实测：带 context_id 的 user_message 续轮不能带 run_context（带则 400 4001），
+ * 工具能力沿用创建该 context 时注册的 capabilities。
+ */
+export function buildV5FollowUpBody({ contextId, historyIds, conversationId, agentRunId, userMessageId, text }) {
+  const body = {
+    history_id_list: [...new Set((historyIds ?? []).filter(Boolean))],
+    turn: {
+      session_id: conversationId,
+      conversation_id: conversationId,
+      user_message_id: userMessageId || uuid4(),
+      agent_run_id: agentRunId || uuid4(),
+    },
+    input: { user_message: { messages: [{ type: 'text', text_content: text || 'Continue.' }] } },
   }
   if (contextId) body.context_id = contextId
   return body
@@ -298,7 +329,7 @@ export function userTextForTurns(messages) {
   const parts = turns.slice(0, -1).map(formatTurn).filter(Boolean)
   let transcript = parts.join('\n\n')
   if (transcript.length > TRANSCRIPT_MAX_CHARS) {
-    transcript = transcript.slice(-TRANSCRIPT_MAX_CHARS)
+    transcript = keepHeadAndTail(transcript, TRANSCRIPT_MAX_CHARS)
   }
   if (lastRole === 'user') {
     const tail = 'User (latest): ' + (textOfContent(last?.content) || '')
@@ -511,13 +542,16 @@ export class ToolCallAccum {
     const index = Number.isInteger(obj?.index) ? obj.index : 0
     let slot = this.slots.get(index)
     if (!slot) {
-      slot = { index, id: '', name: '', arguments: '', fragments: [] }
+      slot = { index, id: '', name: '', rawName: '', arguments: '', fragments: [] }
       this.slots.set(index, slot)
     }
     const id = obj?.tool_call_id ?? obj?.id
     if (id) slot.id = String(id)
     const name = obj?.tool_name ?? obj?.name
-    if (name) slot.name = restoreToolName(name, this.fullToOrig)
+    if (name) {
+      slot.rawName = String(name)
+      slot.name = restoreToolName(name, this.fullToOrig)
+    }
     const fragment = obj?.arguments_delta ?? obj?.arguments ?? ''
     const text = typeof fragment === 'string' ? fragment : (fragment == null ? '' : JSON.stringify(fragment))
     if (text) {
@@ -548,6 +582,7 @@ export class ToolCallAccum {
       index: slot.index,
       id: slot.id || `call_${sha256Hex(String(slot.index)).slice(0, 24)}`,
       name: slot.name,
+      rawName: slot.rawName || slot.name,
       arguments: mergeArgumentFragments(slot.fragments) || slot.arguments,
     }))
   }

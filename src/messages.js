@@ -35,7 +35,9 @@ export function toOpenAiMessages(messages) {
     const blocks = contentBlocksOf(message?.content)
     if (role === 'tool') {
       const callId = message?.toolCallId ?? message?.source?.callId ?? ''
-      out.push({ role: 'tool', tool_call_id: callId, content: textOfBlocks(blocks) })
+      const entry = { role: 'tool', tool_call_id: callId, content: textOfBlocks(blocks) }
+      if (message?.isError === true) entry.is_error = true
+      out.push(entry)
       continue
     }
     if (role === 'assistant') {
